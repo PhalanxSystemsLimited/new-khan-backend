@@ -24,6 +24,10 @@ const schema = z.object({
   // copy of the API that uses the same database: 10 for the one long-running server on Hostinger, 3 on Vercel
   // (many small copies run at once), 3 for a developer's PC. Unset: 3 on Vercel, 10 elsewhere.
   DB_POOL_MAX: z.coerce.number().int().min(1).max(50).default(process.env.VERCEL ? 3 : 10),
+  // How long a request waits for a free connection from this process's pool before it gets "busy, please try
+  // again" (503 RETRY). 10 s: at a rush, queued bookings wait their turn and get their ticket; a shorter wait
+  // (tested at 5 s) turned about twice as many of them into "busy" answers.
+  DB_CONNECT_TIMEOUT_MS: z.coerce.number().int().min(1000).max(60000).default(10000),
   DB_SSL_CA_PATH: z.string().optional().default(''),
   // The same certificate as text (PEM), for hosts without a file system you control (Vercel). Wins over the path.
   DB_SSL_CA: z.string().optional().default(''),

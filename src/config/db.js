@@ -22,12 +22,22 @@ function sslConfig() {
   return { rejectUnauthorized: false };
 }
 
+/**
+ * The longest one statement may run. Inside a transaction it is set per transaction (SET LOCAL), which works through
+ * both Supabase poolers: a stuck statement is cancelled, the transaction rolls back and its row locks are released
+ * (a locked trip row stops every sale on that bus), and the request gets 503 TIMEOUT "please retry".
+ * It limits each statement, not the whole transaction.
+ */
+const STATEMENT_TIMEOUT_MS = 15_000;
+
 export const pool = new pg.Pool({
   connectionString: env.DATABASE_URL,
   max: env.DB_POOL_MAX,
   idleTimeoutMillis: 30_000,
-  connectionTimeoutMillis: 10_000,
-  statement_timeout: 15_000,
+  connectionTimeoutMillis: env.DB_CONNECT_TIMEOUT_MS,
+  // Applies on a direct database connection (e.g. a server next to its own Postgres). Supabase's poolers drop this
+  // setting, so there the database's default (2 min) applies to plain reads; transactions set their own limit below.
+  statement_timeout: STATEMENT_TIMEOUT_MS,
   query_timeout: 20_000,
   // TCP keep-alive: a connection the network has silently dropped is noticed, not found dead on the next request.
   keepAlive: true,
@@ -73,8 +83,10 @@ export async function withTransaction(fn, { isolation = 'READ COMMITTED' } = {})
   };
   client.on('error', onError);
   try {
-    // One round trip: the two statements go in a single message.
-    await client.query(`BEGIN ISOLATION LEVEL ${isolation}; SET LOCAL idle_in_transaction_session_timeout = ${IDLE_IN_TRANSACTION_MS}`);
+    // One round trip: the three statements go in a single message.
+    await client.query(
+      `BEGIN ISOLATION LEVEL ${isolation}; SET LOCAL idle_in_transaction_session_timeout = ${IDLE_IN_TRANSACTION_MS}; SET LOCAL statement_timeout = ${STATEMENT_TIMEOUT_MS}`,
+    );
     const result = await fn(client);
     await client.query('COMMIT');
     return result;

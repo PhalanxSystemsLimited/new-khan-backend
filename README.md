@@ -122,6 +122,7 @@ refuses to start and prints the variable's **name** (never its value).
 | `SUPABASE_SERVICE_ROLE_KEY` | ✔ | – | Same page. **Server only**, never put in the frontend. |
 | `DATABASE_URL` | ✔ | – | Supabase → **Connect** → **Session pooler** string (port 5432, IPv4). Don't use the direct `db.*` host (IPv6 only). |
 | `DB_POOL_MAX` | | `10` (`3` on Vercel) | Connections this process may hold. Supabase's pooler allows about **15 in all** (session mode), shared by every copy of the API on the same database: `10` for the one server on Hostinger, `3` on Vercel, `3` on a developer's PC. Above the limit every request fails until connections free up |
+| `DB_CONNECT_TIMEOUT_MS` | | `10000` | How long a request waits for a free connection from this process's pool before it gets 503 `RETRY` "busy, please try again" (1000–60000) |
 | `DB_SSL` | | `true` | TLS to the DB |
 | `DB_SSL_CA_PATH` | | – | e.g. `certs/supabase-ca.crt`. When set, the DB certificate is fully verified (recommended). |
 | `AUTH_REDIRECT_URL` | | – | Where Supabase sends users from password-reset / confirmation emails |
@@ -204,7 +205,12 @@ server copies within a minute.
 differences:
 
 - `DATABASE_URL`: the Supabase **transaction pooler** URL (port **6543**) is best for serverless; the session
-  pooler (5432) also works. `DB_POOL_MAX=3` (many small instances instead of one big one).
+  pooler (5432) also works but allows only about 15 connections in all, which a few busy instances fill.
+  `DB_POOL_MAX=3` (many small instances instead of one big one). The app needs no change for port 6543: it uses no
+  named prepared statements, no session-wide `SET`, no `LISTEN` or advisory locks; per-transaction settings use
+  `SET LOCAL`. Each transaction limits every statement to 15 s (`SET LOCAL statement_timeout`, `src/config/db.js`);
+  plain reads outside a transaction get the database's default (2 min on Supabase), since the pooler drops the
+  pool's own `statement_timeout`.
 - `DB_SSL_CA`: paste the contents of `certs/supabase-ca.crt` (instead of `DB_SSL_CA_PATH`, a path on your PC).
   `DB_SSL_CA_PATH=certs/supabase-ca.crt` also works, since `vercel.json` ships the `certs` folder.
 - `CRON_SECRET`: any long random text. `NODEJS_HELPERS=0` (Vercel then passes requests to Express untouched, like
