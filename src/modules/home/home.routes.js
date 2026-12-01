@@ -148,6 +148,8 @@ homeRouter.get(
         conductorName: r.conductorName,
         hasConductor: r.hasConductor,
         destinations,
+        // Every city the bus drops at after here, fare or not (the Cargo screen's destination pills).
+        goesTo: [...new Set(later.map((s) => s.city))],
         // A bus can take cargo from here when the voucher can be made here (a boarding point, not the last stop).
         takesCargo: r.isBoardingPoint && !r.endsHere && stops.rows.some((s) => s.routeId === r.routeId && s.stopOrder > r.stopOrder),
       };

@@ -12,7 +12,7 @@ import {
 } from '../../utils/schemas.js';
 import {
   assertCanAccess, cancelBooking, counterCancel, createBooking, getBookingDetail, getCancellationQuote, getCounterQuote,
-  previewPromo, sendCounterCode,
+  previewPromo, sendCounterCode, undoCounterSale,
 } from './bookings.service.js';
 import { reconcileSafepayBooking } from '../payments/payments.routes.js';
 import { checkTicket, ticketQrFor } from './ticketQr.js';
@@ -384,6 +384,25 @@ router.post(
       }
       throw err;
     }
+  },
+);
+
+/** "Undo" on the counter's sold bar: the clerk who just sold it, within 2 minutes, before the voucher. Full cash back. */
+router.post(
+  '/:id/undo-sale',
+  requireAuth,
+  requireRole(...STAFF_ROLES),
+  validate({ params: uuidParam }),
+  async (req, res) => {
+    const result = await undoCounterSale(req.valid.params.id, req.user);
+    await audit({
+      req,
+      action: 'booking.counter_undo',
+      entityType: 'booking',
+      entityId: req.valid.params.id,
+      newData: { pnr: result.booking?.pnr, refunded: result.refunded },
+    });
+    res.json({ data: result.booking, refunded: result.refunded });
   },
 );
 

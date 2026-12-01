@@ -661,3 +661,74 @@ export async function counterCancel(id, staff, { cnic, code, reason }) {
     return { booking: await getBookingDetail(bk.id, client), refund, refundHow: how, identityCheck };
   });
 }
+
+// ---------------------------------------------------------------------------
+// Undo a counter sale: the counter screen sells and prints in one press, with no "are you sure" step. A sale made
+// by mistake is undone by the clerk who made it, straight after (the Undo button shows for 2 minutes; the server
+// allows a little longer for a slow connection). The whole cash is handed back: no cancellation fee, nothing to
+// approve. Not once the terminal's voucher is generated (the cash is counted on it), and not while the booking
+// has an active extra-luggage slip (cancel that first). Anything later goes through the counter refund.
+// ---------------------------------------------------------------------------
+export const UNDO_SALE_SECONDS = 120;
+const UNDO_SALE_GRACE_SECONDS = UNDO_SALE_SECONDS + 60;
+
+export async function undoCounterSale(id, staff) {
+  return withTransaction(async (client) => {
+    const bk = await one(
+      `SELECT bk.id, bk.pnr, bk.status, bk.channel::text AS channel, bk.booked_by_agent_id, bk.trip_id, bk.boarding_stop_id,
+              bk.created_at > now() - make_interval(secs => $2) AS recent
+       FROM bookings bk WHERE bk.id = $1 FOR UPDATE OF bk`,
+      [id, UNDO_SALE_GRACE_SECONDS],
+      client,
+    );
+    if (!bk) throw AppError.notFound('Booking not found');
+    if (bk.bookedByAgentId !== staff.id || bk.channel !== 'counter') {
+      throw new AppError(403, 'Only the person who sold this ticket at the counter can undo the sale.', 'UNDO_NOT_ALLOWED');
+    }
+    if (bk.status !== 'confirmed') throw AppError.unprocessable(`This booking is already ${bk.status}.`);
+    if (!bk.recent) {
+      throw new AppError(422, 'A sale can only be undone in the first 2 minutes. Use "Cancel and refund (customer at counter)" instead.', 'UNDO_EXPIRED');
+    }
+    // The trip row is locked the same way a sale locks it, so a voucher cannot be generated at the same moment.
+    await client.query(`SELECT id FROM trips WHERE id = $1 FOR SHARE`, [bk.tripId]);
+    const voucher = await one(
+      `SELECT voucher_no FROM trip_vouchers WHERE trip_id = $1 AND boarding_stop_id = $2 AND status IN ('generated', 'replaced') LIMIT 1`,
+      [bk.tripId, bk.boardingStopId],
+      client,
+    );
+    if (voucher) {
+      throw new AppError(422, `Voucher ${voucher.voucherNo} has been generated for this bus, so the sale can no longer be undone. Use the counter refund.`, 'UNDO_EXPIRED');
+    }
+    if ((await slipsOfBooking(bk.id, client)).some((s) => s.status === 'active')) {
+      throw AppError.unprocessable('This ticket has an extra-luggage slip. Cancel the slip first, then undo the sale.');
+    }
+
+    // Every payment on it is handed back in full (a counter sale is paid in cash).
+    const { rows: pays } = await query(
+      `SELECT p.id, p.method::text AS method,
+              p.amount - COALESCE((SELECT sum(r.amount) FROM refunds r WHERE r.payment_id = p.id AND r.status <> 'rejected'), 0) AS remaining
+       FROM payments p WHERE p.booking_id = $1 AND p.status = 'succeeded'`,
+      [bk.id],
+      client,
+    );
+    if (pays.some((p) => p.method !== 'cash' && Number(p.remaining) > 0)) {
+      throw AppError.unprocessable('This booking was not paid in cash at the counter. Use the counter refund.');
+    }
+    let refunded = 0;
+    for (const p of pays) {
+      const amount = round2(Number(p.remaining));
+      if (amount <= 0) continue;
+      await client.query(
+        `INSERT INTO refunds (payment_id, booking_id, amount, cancellation_fee, status, reason, channel, processed_by, processed_at)
+         VALUES ($1, $2, $3, 0, 'processed', 'Sale undone at the counter straight after the sale', 'counter', $4, now())`,
+        [p.id, bk.id, amount, staff.id],
+      );
+      await markPaymentRefunded(client, p.id);
+      refunded = round2(refunded + amount);
+    }
+
+    // Trigger bookings_status_change releases all seats.
+    await client.query(`UPDATE bookings SET status = 'cancelled', cancel_reason = 'Sale undone at the counter' WHERE id = $1`, [bk.id]);
+    return { booking: await getBookingDetail(bk.id, client), refunded };
+  });
+}
