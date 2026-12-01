@@ -664,13 +664,14 @@ export async function counterCancel(id, staff, { cnic, code, reason }) {
 
 // ---------------------------------------------------------------------------
 // Undo a counter sale: the counter screen sells and prints in one press, with no "are you sure" step. A sale made
-// by mistake is undone by the clerk who made it, straight after (the Undo button shows for 2 minutes; the server
-// allows a little longer for a slow connection). The whole cash is handed back: no cancellation fee, nothing to
-// approve. Not once the terminal's voucher is generated (the cash is counted on it), and not while the booking
-// has an active extra-luggage slip (cancel that first). Anything later goes through the counter refund.
+// by mistake is undone by the clerk who made it, straight after (the Undo button shows for 15 seconds; the server
+// allows 15 more, counted from when the booking was saved, for a slow connection and the time the sale itself
+// takes). The whole cash is handed back: no cancellation fee, nothing to approve. Not once the terminal's voucher
+// is generated (the cash is counted on it), and not while the booking has an active extra-luggage slip (cancel that
+// first). Anything later goes through the counter refund.
 // ---------------------------------------------------------------------------
-export const UNDO_SALE_SECONDS = 120;
-const UNDO_SALE_GRACE_SECONDS = UNDO_SALE_SECONDS + 60;
+export const UNDO_SALE_SECONDS = 15;
+const UNDO_SALE_GRACE_SECONDS = UNDO_SALE_SECONDS + 15;
 
 export async function undoCounterSale(id, staff) {
   return withTransaction(async (client) => {
@@ -687,7 +688,7 @@ export async function undoCounterSale(id, staff) {
     }
     if (bk.status !== 'confirmed') throw AppError.unprocessable(`This booking is already ${bk.status}.`);
     if (!bk.recent) {
-      throw new AppError(422, 'A sale can only be undone in the first 2 minutes. Use "Cancel and refund (customer at counter)" instead.', 'UNDO_EXPIRED');
+      throw new AppError(422, 'A sale can only be undone in the first 15 seconds. Use "Cancel and refund (customer at counter)" instead.', 'UNDO_EXPIRED');
     }
     // The trip row is locked the same way a sale locks it, so a voucher cannot be generated at the same moment.
     await client.query(`SELECT id FROM trips WHERE id = $1 FOR SHARE`, [bk.tripId]);

@@ -387,7 +387,7 @@ router.post(
   },
 );
 
-/** "Undo" on the counter's sold bar: the clerk who just sold it, within 2 minutes, before the voucher. Full cash back. */
+/** "Undo" on the counter's sold bar: the clerk who just sold it, within 15 seconds, before the voucher. Full cash back. */
 router.post(
   '/:id/undo-sale',
   requireAuth,
