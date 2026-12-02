@@ -139,7 +139,9 @@ export async function loadingView(client, { tripId, stopId, user }) {
     )
   ).n;
   const totals = list ? (list.status === 'open' ? await liveTotals(client, list.id) : frozenTotals(list)) : null;
-  const open = !voucher && !['cancelled', 'arrived'].includes(trip.status);
+  // Loading stops at this terminal's departure time (delay included), and when the voucher is generated.
+  const pastDue = !voucher && dueHere(trip, stop) <= Date.now();
+  const open = !voucher && !pastDue && !['cancelled', 'arrived'].includes(trip.status);
   return {
     trip: { id: trip.id, status: trip.status, routeName: trip.routeName, busNo: trip.busNo, fleetNo: trip.fleetNo, departureAt: trip.departureAt },
     stop: { id: stop.id, terminalId: stop.terminalId, city: stop.city, terminal: stop.terminal, time: stop.time },
@@ -150,6 +152,8 @@ export async function loadingView(client, { tripId, stopId, user }) {
     waiting,
     otherWaiting,
     canEdit: open && (!list || list.status === 'open') && canLoadAt(user, stop),
+    // Why loading is closed although no voucher is made yet (the screen shows it).
+    closedReason: pastDue && !['cancelled', 'arrived'].includes(trip.status) ? closedMessage(trip, stop) : null,
     canLoadHere: canLoadAt(user, stop),
   };
 }
@@ -158,12 +162,21 @@ const frozenTotals = (l) => ({
   parcelCount: l.parcelCount, receiverCount: l.receiverCount, pieces: l.pieces, weightKg: l.weightKg, paidTotal: l.paidTotal, toPayTotal: l.toPayTotal,
 });
 
+/**
+ * When the bus leaves this terminal, a reported delay included. Loading closes then (like counter selling): a bus
+ * that is late but still here is given a delay on Trips & boarding first, which moves this time and reopens it.
+ */
+const dueHere = (trip, stop) => new Date(stop.time).getTime() + (trip.delayMinutes ?? 0) * 60_000;
+const closedMessage = (trip, stop) =>
+  `The bus's departure time from ${stop.city} (${pkTime(new Date(dueHere(trip, stop)))}) has passed, so loading is closed. If the bus is late and still here, report the delay first (Trips & boarding).`;
+
 /** Why a list cannot change right now (or null). Run with the trip locked. */
 async function checkCanEdit(client, { trip, stop, user }) {
   if (!canLoadAt(user, stop)) {
     throw AppError.forbidden(user.terminalId ? `Only ${stop.city} cargo staff (or a manager) can load cargo here.` : 'Your account has no terminal. Ask an admin to set one.');
   }
   if (['cancelled', 'arrived'].includes(trip.status)) throw AppError.unprocessable(`This trip is ${trip.status}.`);
+  if (dueHere(trip, stop) <= Date.now()) throw new AppError(422, closedMessage(trip, stop), 'DEPARTURE_PASSED');
   const v = await one(`SELECT voucher_no FROM trip_vouchers WHERE trip_id = $1 AND boarding_stop_id = $2 AND status = 'generated'`, [trip.id, stop.id], client);
   if (v) throw AppError.unprocessable(`The ${stop.city} voucher is already generated (no. ${v.voucherNo}): the cargo list is closed.`);
 }

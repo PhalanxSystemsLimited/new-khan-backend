@@ -19,8 +19,6 @@ import { confirmedSql } from '../trips/busConfirm.js';
 const TZ = 'Asia/Karachi';
 const today = () => new Date().toLocaleDateString('en-CA', { timeZone: TZ });
 const ACTIVE = `('held', 'reserved', 'confirmed', 'boarded')`;
-/** Counter sales stop this long after the bus was due (bookings.service treats it as gone then too). */
-const SELL_GRACE_MS = 12 * 60 * 60_000;
 
 export const homeRouter = Router();
 
@@ -138,10 +136,11 @@ homeRouter.get(
         seatsLeft: Math.max(0, r.seats - r.taken),
         seats: r.seats,
         voucher: r.voucherId ? { id: r.voucherId, voucherNo: r.voucherNo } : null,
-        // Counter sales close when this terminal's voucher is generated, or 12 hours after the bus was due here
-        // (a forgotten departure; the same rule the booking itself checks).
+        // Counter sales close at the bus's departure time from here (a reported delay included), or when this
+        // terminal's voucher is generated: the same rule the booking itself checks. A late bus is on the counter's
+        // "Late" list for its voucher only; a delay reported on it moves its time and it is on sale again.
         canSell: boards && !r.voucherId && r.bookingOpen && ['scheduled', 'delayed', 'boarding', 'departed'].includes(r.status)
-          && due > now - SELL_GRACE_MS,
+          && due > now,
         lastLeft: r.lastLeft,
         lastLeftAt: r.lastLeftAt,
         driverName: r.driverName,

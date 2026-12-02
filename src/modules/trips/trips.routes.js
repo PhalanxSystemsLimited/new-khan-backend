@@ -82,10 +82,10 @@ router.get('/search', searchLimiter, optionalAuth, validate({ query: searchSchem
      ) lv ON TRUE
      WHERE t.status IN ('scheduled', 'delayed', 'boarding', 'departed')
        AND t.booking_open
-       -- Online: closes ONLINE_CUTOFF_MINUTES before the bus is due at this terminal. Counter staff: until the
-       -- voucher (checked below); 12 hours after the due time it drops off as a forgotten departure.
+       -- Online: closes ONLINE_CUTOFF_MINUTES before the bus is due at this terminal. Staff: at the due time (a
+       -- reported delay included; the same rule as a counter sale), and at the voucher (checked below).
        AND t.departure_at + make_interval(mins => bs.minutes_from_origin + t.delay_minutes)
-           > CASE WHEN $6 THEN now() - interval '12 hours' ELSE now() + make_interval(mins => $7) END
+           > CASE WHEN $6 THEN now() ELSE now() + make_interval(mins => $7) END
        AND t.departure_at >= ($3::date::timestamp AT TIME ZONE 'Asia/Karachi') - interval '1 day'
        AND t.departure_at <  ($3::date::timestamp AT TIME ZONE 'Asia/Karachi') + interval '1 day'
        AND ((t.departure_at + make_interval(mins => bs.minutes_from_origin)) AT TIME ZONE 'Asia/Karachi')::date = $3::date

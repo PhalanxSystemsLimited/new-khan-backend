@@ -231,8 +231,16 @@ export async function createBooking(user, input) {
     if (staff && input.promoCode) throw AppError.unprocessable('Promo codes are for online bookings only, not at the counter.');
     const now = Date.now();
     if (staff) {
-      // Counter: until the terminal's voucher (checked above); a departure 12 hours overdue is treated as gone.
-      if (dueAt <= now - 12 * 3_600_000) throw AppError.unprocessable('This departure has already passed.');
+      // Counter (all staff): until the bus's departure time from this terminal, a reported delay included, and
+      // until the terminal's voucher (checked above). A bus that is late but still here is given a delay first
+      // (Trips & boarding), which moves this time and opens selling again.
+      if (dueAt <= now) {
+        throw new AppError(
+          422,
+          `This bus's departure time from ${stop.city} has passed, so tickets can no longer be sold on it. If it is late and still here, report the delay first (Trips & boarding).`,
+          'DEPARTURE_PASSED',
+        );
+      }
     } else if (dueAt - env.ONLINE_CUTOFF_MINUTES * 60_000 <= now) {
       throw AppError.unprocessable(
         `Online booking from ${stop.city} has closed (${env.ONLINE_CUTOFF_MINUTES} minutes before the bus arrives). Please book at the ${stop.city} counter.`,

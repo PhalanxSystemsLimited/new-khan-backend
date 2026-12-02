@@ -375,7 +375,11 @@ The very first super admin is set in SQL (§2.1 step 4). People who work but do 
 counter staff press *Generate voucher*. It gets a 10-digit number from the same series as the report vouchers, is frozen, lists the
 paid passengers boarding there by destination, how many are on the bus after the terminal, terminal cash (paid in cash at the
 counter), online paid, load, cargo and the terminal's fixed deductions (*Terminal deductions*), and the cash handed to the conductor.
-Generating it closes booking from that terminal (search and counter). A paid passenger the conductor marks *did not travel*
+Generating it closes booking from that terminal (search and counter). **Counter selling and cargo loading also close at the bus's
+departure time from that terminal** (a reported delay included; all staff, refused by the server with `DEPARTURE_PASSED`): the
+Counter and Cargo screens list only buses still to come, and a late bus without its voucher sits in a folded "Late" section with
+only *Generate voucher* (Cargo: view the list). A bus that is late but still at the terminal gets a delay first (Trips &
+boarding), which moves its time and opens selling and loading again. A paid passenger the conductor marks *did not travel*
 keeps their fare in the money figures (terminal cash / online paid, and road income on the report): no-shows are not refunded;
 only the seat counts leave them out, and the voucher lists them as "(did not travel)". The conductor can mark a no-show until
 the bus arrives; after that only a manager or admin. **A bus cannot be marked Arrived** while a terminal that sold tickets, took
