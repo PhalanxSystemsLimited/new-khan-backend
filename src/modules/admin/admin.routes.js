@@ -291,6 +291,159 @@ router.get('/reports/summary', validate({ query: rangeSchema }), async (req, res
 });
 
 /**
+ * The dashboard's terminal figures for one day (Pakistan time). A booking counts for the terminal where its
+ * passengers BOARD (counter staff only sell at their own terminal, so a counter sale is at the selling counter).
+ * The same rules as /reports/summary, so the terminals add up to the company totals:
+ *   bookings and seats: bookings made that day that are paid (confirmed / completed), seats not cancelled;
+ *   ticket money: payments received that day (counter cash, conductor on the bus, online);
+ *   refunds paid and cancellations made that day.
+ * Plus: extra load slips written that day (not cancelled), cargo money taken that day at the terminal (paid at
+ * booking or collected from the receiver), parcels booked here / arrived here that day, parcels waiting here now,
+ * and the buses leaving the terminal that day (how full, vouchers made). With terminalId also: ticket money by hour,
+ * where the passengers travelling from there that day go, and their genders, and that terminal's departures.
+ */
+const terminalsSchema = z.object({ date: isoDate, terminalId: z.coerce.number().int().positive().optional() }).strict();
+
+router.get('/reports/terminals', validate({ query: terminalsSchema }), async (req, res) => {
+  const { date, terminalId } = req.valid.query;
+  // The day as a time range (index friendly): Pakistan midnight to midnight.
+  const DAY = `($1::date::timestamp AT TIME ZONE 'Asia/Karachi')`;
+  const NEXT = `(($1::date + 1)::timestamp AT TIME ZONE 'Asia/Karachi')`;
+  const p = [date];
+  const { rows: terminals } = await query(
+    `SELECT t.id, t.name, c.name AS city FROM terminals t JOIN cities c ON c.id = t.city_id
+     WHERE t.is_active ORDER BY c.name, t.name`,
+  );
+  const byTerminal = async (sql) => new Map((await query(sql, p)).rows.map((r) => [r.terminalId, r]));
+
+  const sales = await byTerminal(
+    `SELECT rs.terminal_id, count(*)::int AS bookings,
+            COALESCE(sum((SELECT count(*) FROM tickets tk WHERE tk.booking_id = b.id AND tk.status <> 'cancelled')), 0)::int AS seats
+     FROM bookings b JOIN route_stops rs ON rs.id = b.boarding_stop_id
+     WHERE b.status IN ('confirmed', 'completed') AND b.created_at >= ${DAY} AND b.created_at < ${NEXT}
+     GROUP BY rs.terminal_id`,
+  );
+  const money = await byTerminal(
+    `SELECT rs.terminal_id, COALESCE(sum(py.amount), 0) AS total,
+            COALESCE(sum(py.amount) FILTER (WHERE py.method = 'cash' AND b.channel <> 'on_road'), 0) AS counter_cash,
+            COALESCE(sum(py.amount) FILTER (WHERE py.method = 'cash' AND b.channel = 'on_road'), 0) AS on_bus,
+            COALESCE(sum(py.amount) FILTER (WHERE py.method <> 'cash'), 0) AS online
+     FROM payments py JOIN bookings b ON b.id = py.booking_id JOIN route_stops rs ON rs.id = b.boarding_stop_id
+     WHERE py.status IN ('succeeded', 'partially_refunded', 'refunded') AND py.paid_at >= ${DAY} AND py.paid_at < ${NEXT}
+     GROUP BY rs.terminal_id`,
+  );
+  const refunds = await byTerminal(
+    `SELECT rs.terminal_id, COALESCE(sum(rf.amount), 0) AS amount
+     FROM refunds rf JOIN bookings b ON b.id = rf.booking_id JOIN route_stops rs ON rs.id = b.boarding_stop_id
+     WHERE rf.status = 'processed' AND rf.processed_at >= ${DAY} AND rf.processed_at < ${NEXT}
+     GROUP BY rs.terminal_id`,
+  );
+  const cancels = await byTerminal(
+    `SELECT rs.terminal_id, count(*)::int AS n
+     FROM bookings b JOIN route_stops rs ON rs.id = b.boarding_stop_id
+     WHERE b.status = 'cancelled' AND b.cancelled_at >= ${DAY} AND b.cancelled_at < ${NEXT}
+     GROUP BY rs.terminal_id`,
+  );
+  const loads = await byTerminal(
+    `SELECT COALESCE(ls.terminal_id, rs.terminal_id) AS terminal_id, count(*)::int AS n, COALESCE(sum(ls.amount), 0)::int AS amount
+     FROM load_slips ls JOIN route_stops rs ON rs.id = ls.stop_id
+     WHERE ls.status = 'active' AND ls.created_at >= ${DAY} AND ls.created_at < ${NEXT}
+     GROUP BY 1`,
+  ).catch(() => new Map()); // before the load-slip migration
+  const cargoMoney = await byTerminal(
+    `SELECT paid_terminal_id AS terminal_id, COALESCE(sum(charge), 0)::int AS amount
+     FROM parcels WHERE status <> 'cancelled' AND paid_at >= ${DAY} AND paid_at < ${NEXT} AND paid_terminal_id IS NOT NULL
+     GROUP BY paid_terminal_id`,
+  ).catch(() => new Map());
+  const cargoBooked = await byTerminal(
+    `SELECT from_terminal_id AS terminal_id, count(*)::int AS n FROM parcels
+     WHERE status <> 'cancelled' AND created_at >= ${DAY} AND created_at < ${NEXT} GROUP BY from_terminal_id`,
+  ).catch(() => new Map());
+  const cargoArrived = await byTerminal(
+    `SELECT to_terminal_id AS terminal_id, count(*)::int AS n FROM parcels
+     WHERE arrived_at >= ${DAY} AND arrived_at < ${NEXT} GROUP BY to_terminal_id`,
+  ).catch(() => new Map());
+  const cargoWaiting = new Map((await query(
+    `SELECT to_terminal_id AS terminal_id, count(*)::int AS n FROM parcels WHERE status = 'arrived' GROUP BY to_terminal_id`,
+  ).catch(() => ({ rows: [] }))).rows.map((r) => [r.terminalId, r]));
+
+  // Buses leaving each terminal that day: a boarding point that is not the bus's last stop, due there that day.
+  const { rows: deps } = await query(
+    `SELECT rs.terminal_id, t.id AS trip_id, t.status::text AS status, r.name AS route_name, b.registration_no AS bus_no,
+            t.departure_at + make_interval(mins => rs.minutes_from_origin + t.delay_minutes) AS here_at,
+            (SELECT count(*) FROM layout_seats ls WHERE ls.layout_id = b.layout_id AND ls.is_bookable)::int AS seats,
+            (SELECT count(*) FROM tickets tk WHERE tk.trip_id = t.id AND tk.status IN ('held', 'reserved', 'confirmed', 'boarded'))::int AS taken,
+            EXISTS (SELECT 1 FROM trip_vouchers v WHERE v.trip_id = t.id AND v.boarding_stop_id = rs.id AND v.status = 'generated') AS voucher
+     FROM trips t
+     JOIN routes r ON r.id = t.route_id
+     JOIN buses b ON b.id = t.bus_id
+     JOIN route_stops rs ON rs.route_id = t.route_id AND rs.is_boarding_point
+     WHERE t.status <> 'cancelled'
+       AND rs.stop_order < (SELECT max(x.stop_order) FROM route_stops x WHERE x.route_id = t.route_id)
+       AND t.departure_at + make_interval(mins => rs.minutes_from_origin + t.delay_minutes) >= ${DAY}
+       AND t.departure_at + make_interval(mins => rs.minutes_from_origin + t.delay_minutes) < ${NEXT}
+     ORDER BY here_at`,
+    p,
+  );
+
+  const n = (x) => Number(x ?? 0);
+  const rows = terminals.map((t) => {
+    const m = money.get(t.id);
+    const mine = deps.filter((d) => d.terminalId === t.id);
+    const tickets = { bookings: sales.get(t.id)?.bookings ?? 0, seats: sales.get(t.id)?.seats ?? 0, money: n(m?.total), counterCash: n(m?.counterCash), onBus: n(m?.onBus), online: n(m?.online), refunds: n(refunds.get(t.id)?.amount), cancellations: cancels.get(t.id)?.n ?? 0 };
+    const load = { slips: loads.get(t.id)?.n ?? 0, amount: n(loads.get(t.id)?.amount) };
+    const cargo = { money: n(cargoMoney.get(t.id)?.amount), booked: cargoBooked.get(t.id)?.n ?? 0, arrived: cargoArrived.get(t.id)?.n ?? 0, waiting: cargoWaiting.get(t.id)?.n ?? 0 };
+    const buses = { count: mine.length, seats: mine.reduce((s, d) => s + d.seats, 0), taken: mine.reduce((s, d) => s + d.taken, 0), vouchersDone: mine.filter((d) => d.voucher).length };
+    buses.vouchersToDo = buses.count - buses.vouchersDone;
+    return { ...t, takings: tickets.money + load.amount + cargo.money, tickets, load, cargo, buses };
+  });
+
+  let detail = null;
+  if (terminalId) {
+    const one_ = rows.find((r) => r.id === terminalId);
+    if (!one_) throw AppError.notFound('Terminal not found');
+    const { rows: hours } = await query(
+      `SELECT extract(hour FROM py.paid_at AT TIME ZONE 'Asia/Karachi')::int AS hour, COALESCE(sum(py.amount), 0) AS amount
+       FROM payments py JOIN bookings b ON b.id = py.booking_id JOIN route_stops rs ON rs.id = b.boarding_stop_id
+       WHERE rs.terminal_id = $2 AND py.status IN ('succeeded', 'partially_refunded', 'refunded')
+         AND py.paid_at >= ${DAY} AND py.paid_at < ${NEXT}
+       GROUP BY 1`,
+      [date, terminalId],
+    );
+    const hourly = Array.from({ length: 24 }, (_, h) => n(hours.find((x) => x.hour === h)?.amount));
+    // Passengers travelling from this terminal that day (on the buses above): where to, and their genders.
+    const tripIds = deps.filter((d) => d.terminalId === terminalId).map((d) => d.tripId);
+    const { rows: pax } = tripIds.length
+      ? await query(
+          `SELECT dc.name AS city, tk.passenger_gender::text AS gender, count(*)::int AS n
+           FROM tickets tk JOIN bookings b ON b.id = tk.booking_id
+           JOIN route_stops bs ON bs.id = b.boarding_stop_id
+           JOIN route_stops ds ON ds.id = b.dropping_stop_id JOIN terminals dt ON dt.id = ds.terminal_id JOIN cities dc ON dc.id = dt.city_id
+           WHERE tk.trip_id = ANY ($1::bigint[]) AND bs.terminal_id = $2 AND tk.status IN ('confirmed', 'boarded')
+           GROUP BY 1, 2`,
+          [tripIds, terminalId],
+        )
+      : { rows: [] };
+    const dest = new Map();
+    const gender = { male: 0, female: 0, other: 0 };
+    for (const x of pax) {
+      dest.set(x.city, (dest.get(x.city) ?? 0) + x.n);
+      gender[x.gender] = (gender[x.gender] ?? 0) + x.n;
+    }
+    detail = {
+      hourly,
+      destinations: [...dest].map(([city, passengers]) => ({ city, passengers })).sort((a, b) => b.passengers - a.passengers),
+      gender,
+      departures: deps
+        .filter((d) => d.terminalId === terminalId)
+        .map((d) => ({ tripId: d.tripId, hereAt: d.hereAt, routeName: d.routeName, busNo: d.busNo, status: d.status, seats: d.seats, taken: d.taken, voucher: d.voucher })),
+    };
+  }
+  res.set('Cache-Control', 'no-store');
+  res.json({ data: { date, terminals: rows, detail } });
+});
+
+/**
  * Cash report: per day (Pakistan time) and per staff member, every kind of cash that person took and paid back:
  *   - tickets: cash for counter sales and road passengers (payments), less cash refunds they paid out. A refund counts
  *     for whoever recorded it as paid: counter refunds (the clerk), and refunds of CASH tickets marked paid later
