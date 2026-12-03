@@ -29,7 +29,9 @@ router.get('/routes', async (_req, res) => {
             ot.name AS origin_terminal, dt.name AS destination_terminal,
             ot.city_id AS origin_city_id, dt.city_id AS destination_city_id,
             oc.name AS origin_city, dc.name AS destination_city,
-            (SELECT count(*) FROM route_stops rs WHERE rs.route_id = r.id)::int AS stop_count
+            (SELECT count(*) FROM route_stops rs WHERE rs.route_id = r.id)::int AS stop_count,
+            -- The stops in order: the New route form says when a route (or its return) already exists.
+            ARRAY(SELECT rs.terminal_id FROM route_stops rs WHERE rs.route_id = r.id ORDER BY rs.stop_order) AS stop_terminal_ids
      FROM routes r
      JOIN terminals ot ON ot.id = r.origin_terminal_id
      JOIN terminals dt ON dt.id = r.destination_terminal_id

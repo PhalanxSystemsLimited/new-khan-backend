@@ -117,22 +117,43 @@ const routeSchema = z
     distanceKm: z.number().positive().max(5000).optional(),
     stops: stopsArray,
     schedules: routeSchedulesSchema.optional(),
+    // "Also create the return route": the same stops the other way, made in the same go (both or neither). The
+    // form works the reversed stops out; they get the same checks as any route. Schedules are for the outbound only.
+    returnRoute: z
+      .object({
+        code: z.string().trim().toUpperCase().regex(/^[A-Z0-9-]{2,20}$/),
+        name: text(3, 150),
+        distanceKm: z.number().positive().max(5000).optional(),
+        stops: stopsArray,
+      })
+      .strict()
+      .optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((b, ctx) => {
+    if (b.returnRoute && b.returnRoute.code === b.code) {
+      ctx.addIssue({ code: 'custom', path: ['returnRoute', 'code'], message: 'The return route needs its own code' });
+    }
+  });
 
 router.post('/', ...admin, validate({ body: routeSchema }), async (req, res) => {
   const b = req.valid.body;
-  const last = b.stops[b.stops.length - 1];
-  const { route, schedules } = await withTransaction(async (client) => {
-    const taken = await one(`SELECT id FROM routes WHERE code = $1`, [b.code], client);
-    if (taken) throw AppError.conflict(`Route code ${b.code} is already used. Choose another code.`);
-    const r = await one(
-      `INSERT INTO routes (code, name, origin_terminal_id, destination_terminal_id, distance_km, est_duration_minutes)
-       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-      [b.code, b.name, b.stops[0].terminalId, last.terminalId, b.distanceKm ?? null, last.minutesFromOrigin],
-      client,
-    );
-    await replaceStops(client, r.id, b.stops);
+  const { route, schedules, returnRoute } = await withTransaction(async (client) => {
+    const insertRoute = async (x) => {
+      const taken = await one(`SELECT id FROM routes WHERE code = $1`, [x.code], client);
+      if (taken) throw AppError.conflict(`Route code ${x.code} is already used. Choose another code.`);
+      const end = x.stops[x.stops.length - 1];
+      const row = await one(
+        `INSERT INTO routes (code, name, origin_terminal_id, destination_terminal_id, distance_km, est_duration_minutes)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+        [x.code, x.name, x.stops[0].terminalId, end.terminalId, x.distanceKm ?? null, end.minutesFromOrigin],
+        client,
+      );
+      await replaceStops(client, row.id, x.stops);
+      return row;
+    };
+    const r = await insertRoute(b);
+    const back = b.returnRoute ? await insertRoute(b.returnRoute) : null;
     // The route and its schedules are made together: both or neither.
     const made = [];
     for (const t of b.schedules?.times ?? []) {
@@ -147,13 +168,21 @@ router.post('/', ...admin, validate({ body: routeSchema }), async (req, res) => 
         ),
       );
     }
-    return { route: await getRouteWithStops(r.id, client), schedules: made };
+    return {
+      route: await getRouteWithStops(r.id, client),
+      schedules: made,
+      returnRoute: back ? await getRouteWithStops(back.id, client) : null,
+    };
   });
-  await audit({ req, action: 'route.create', entityType: 'route', entityId: route.id, newData: b });
+  const { returnRoute: backBody, ...outBody } = b;
+  await audit({ req, action: 'route.create', entityType: 'route', entityId: route.id, newData: outBody });
+  if (returnRoute) {
+    await audit({ req, action: 'route.create', entityType: 'route', entityId: returnRoute.id, newData: { ...backBody, returnOf: route.code } });
+  }
   for (const s of schedules) {
     await audit({ req, action: 'schedule.create', entityType: 'schedule', entityId: s.id, newData: { ...s, madeWithRoute: route.code } });
   }
-  res.status(201).json({ data: route, schedules });
+  res.status(201).json({ data: route, schedules, returnRoute });
 });
 
 router.patch(
