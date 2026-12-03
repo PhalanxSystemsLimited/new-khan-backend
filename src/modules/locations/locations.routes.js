@@ -83,9 +83,11 @@ const terminalSchema = z
   .object({
     cityId: intId,
     name: text(2, 120),
-    code: z.string().trim().toUpperCase().regex(/^[A-Z0-9-]{2,10}$/, 'Code: 2-10 letters, digits or hyphens'),
+    // Optional: the admin form no longer asks for it (the New Khan team does not use terminal codes); the system
+    // makes one from the city when it is left out (autoTerminalCode).
+    code: z.string().trim().toUpperCase().regex(/^[A-Z0-9-]{2,10}$/, 'Code: 2-10 letters, digits or hyphens').optional(),
     address: longText(500).optional(),
-    phone: phone.optional(),
+    phone: phone.nullable().optional(), // a Pakistani mobile, as for bookings; null on Edit removes it
     latitude: z.number().min(-90).max(90).optional(),
     longitude: z.number().min(-180).max(180).optional(),
     isActive: z.boolean().optional(),
@@ -105,13 +107,40 @@ const TERMINAL_COLS = {
   isOrigin: 'is_origin',
 };
 
+/**
+ * A terminal's code when none is given: NK- and the city's first three letters (Multan -> NK-MUL), then -2, -3 ...
+ * when taken (a second terminal in the city, or two towns starting alike). Internal only: tickets, vouchers and
+ * reports show the terminal's name and city. Existing terminals keep their codes.
+ */
+async function autoTerminalCode(cityId) {
+  const city = await one(`SELECT name FROM cities WHERE id = $1`, [cityId]);
+  if (!city) throw AppError.badRequest('Choose a city.', [{ field: 'cityId', message: 'Choose a city.' }]);
+  const letters = String(city.name).toUpperCase().replace(/[^A-Z]/g, '').slice(0, 3).padEnd(3, 'X');
+  const base = `NK-${letters}`;
+  const { rows } = await query(`SELECT code FROM terminals WHERE code = $1 OR code LIKE $2`, [base, `${base}-%`]);
+  const taken = new Set(rows.map((r) => r.code));
+  if (!taken.has(base)) return base;
+  for (let n = 2; n < 1000; n++) if (!taken.has(`${base}-${n}`)) return `${base}-${n}`;
+  throw AppError.conflict('Too many terminals for this town.');
+}
+
 router.post('/terminals', ...admin, validate({ body: terminalSchema }), async (req, res) => {
   const b = req.valid.body;
-  const t = await one(
-    `INSERT INTO terminals (city_id, name, code, address, phone, latitude, longitude, is_active)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, TRUE)) RETURNING *`,
-    [b.cityId, b.name, b.code, b.address ?? null, b.phone ?? null, b.latitude ?? null, b.longitude ?? null, b.isActive ?? null],
-  );
+  // Two terminals saved at the same moment could pick the same free code: the database refuses the second, which
+  // then takes the next one.
+  let t = null;
+  for (let attempt = 0; !t; attempt++) {
+    const code = b.code ?? (await autoTerminalCode(b.cityId));
+    try {
+      t = await one(
+        `INSERT INTO terminals (city_id, name, code, address, phone, latitude, longitude, is_active)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, COALESCE($8, TRUE)) RETURNING *`,
+        [b.cityId, b.name, code, b.address ?? null, b.phone ?? null, b.latitude ?? null, b.longitude ?? null, b.isActive ?? null],
+      );
+    } catch (err) {
+      if (err.code !== '23505' || b.code || attempt >= 4) throw err;
+    }
+  }
   if (b.isOrigin !== undefined) Object.assign(t, await one(`UPDATE terminals SET is_origin = $2 WHERE id = $1 RETURNING is_origin`, [t.id, b.isOrigin]));
   res.status(201).json({ data: t });
 });
