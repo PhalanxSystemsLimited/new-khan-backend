@@ -199,21 +199,158 @@ router.delete('/:id', ...admin, validate({ params: idParam }), async (req, res) 
 });
 
 /**
- * Replace the full stop list. Blocked once bookings use the stops. The route's fares belong to its old stops and are
- * deleted with them: the request must say so (deleteFares), so the admin is warned with the count first.
+ * Adds and removes stops on a route WITHOUT recreating the ones it keeps, so every booking, fare, voucher, cargo
+ * list and load slip that points at a kept stop stays valid (this works after tickets are sold). Allowed when:
+ *  - the first stop stays the same (a new start would move every trip's departure: that is a new route);
+ *  - the stops it keeps stay in the same order (a sold Lahore -> Sargodha ticket must not run backwards);
+ *  - a removed stop was never used (no bookings, vouchers, parcels...; its own fares go with it);
+ *  - the last stop changes only while no bus of the route is on the road (it would end somewhere it is not going).
+ * New stops can go anywhere after the first. Returns null when the change is not of this kind (the caller decides).
+ */
+async function mergeStops(client, { id, old, stops, deleteFares, confirmStopsChange }) {
+  const newIdx = new Map(stops.map((s, i) => [s.terminalId, i]));
+  const kept = old.filter((o) => newIdx.has(o.terminalId));
+  const removed = old.filter((o) => !newIdx.has(o.terminalId));
+  const added = stops.filter((s) => !old.some((o) => o.terminalId === s.terminalId));
+  const sameStart = stops[0].terminalId === old[0].terminalId;
+  const keptInOrder = kept.every((o, k) => k === 0 || newIdx.get(o.terminalId) > newIdx.get(kept[k - 1].terminalId));
+  if (!sameStart || !keptInOrder || !kept.length) return null;
+
+  const names = async (ids) => (ids.length
+    ? (await query(`SELECT t.id, c.name AS city FROM terminals t JOIN cities c ON c.id = t.city_id WHERE t.id = ANY ($1::int[])`, [ids], client)).rows
+    : []);
+  const cityOf = new Map([...(await names([...added.map((s) => s.terminalId), ...removed.map((o) => o.terminalId)]))].map((t) => [t.id, t.city]));
+  const list = (xs) => (xs.length > 1 ? `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}` : xs[0] ?? '');
+
+  // A new last stop while a bus of this route is on the road: it would suddenly end somewhere it is not going.
+  if (stops[stops.length - 1].terminalId !== old[old.length - 1].terminalId) {
+    const { rows: onRoad } = await query(
+      `SELECT b.registration_no FROM trips t JOIN buses b ON b.id = t.bus_id WHERE t.route_id = $1 AND t.status = 'departed' ORDER BY t.departure_at`,
+      [id],
+      client,
+    );
+    if (onRoad.length) {
+      throw new AppError(
+        409,
+        `Bus ${list(onRoad.map((r) => r.registrationNo))} on this route ${onRoad.length === 1 ? 'is' : 'are'} on the road. Change the last stop after ${onRoad.length === 1 ? 'it arrives' : 'they arrive'} (stops in the middle can be added now).`,
+        'BUS_ON_ROAD',
+      );
+    }
+  }
+  // A stop that has been used keeps its history: it cannot be removed (its own fares can).
+  for (const o of removed) {
+    await assertUnused(client, 'route_stops', o.id, {
+      what: `The ${cityOf.get(o.terminalId)} stop`,
+      instead: 'Untick Boards and Drops on it instead: it then stays on the route but nothing is sold there.',
+      skip: ['fares'],
+    });
+  }
+  const removedIds = removed.map((o) => o.id);
+  const faresGone = removedIds.length
+    ? (await one(`SELECT count(*)::int AS n FROM fares WHERE from_stop_id = ANY ($1::int[]) OR to_stop_id = ANY ($1::int[])`, [removedIds], client)).n
+    : 0;
+  if (faresGone && !deleteFares) {
+    throw new AppError(
+      409,
+      `Removing ${list(removed.map((o) => cityOf.get(o.terminalId)))} deletes ${faresGone} fare${faresGone === 1 ? '' : 's'} to and from ${removed.length === 1 ? 'it' : 'them'}. The route's other fares stay.`,
+      'FARES_WOULD_BE_DELETED',
+      { fares: faresGone },
+    );
+  }
+  // Booked tickets stay as they are; the admin is told first, with what changes for those buses.
+  const retimed = kept.some((o) => {
+    const s = stops[newIdx.get(o.terminalId)];
+    return o.minutesFromOrigin !== s.minutesFromOrigin || o.stayMinutes !== s.stayMinutes;
+  });
+  const booked = (await one(
+    `SELECT count(*)::int AS n FROM bookings b JOIN trips t ON t.id = b.trip_id
+     WHERE t.route_id = $1 AND t.status IN ('scheduled', 'delayed', 'boarding') AND b.status IN ('pending', 'confirmed')`,
+    [id],
+    client,
+  )).n;
+  if (booked && !confirmStopsChange) {
+    const what = [
+      added.length ? `also stop at ${list(added.map((s) => cityOf.get(s.terminalId)))}` : '',
+      removed.length ? `no longer stop at ${list(removed.map((o) => cityOf.get(o.terminalId)))}` : '',
+    ].filter(Boolean).join(' and ');
+    throw new AppError(
+      409,
+      `${booked} booking${booked === 1 ? '' : 's'} on this route's coming trips keep${booked === 1 ? 's' : ''} ${booked === 1 ? 'its' : 'their'} ticket${booked === 1 ? '' : 's'}. Buses on this route will ${what}.${retimed ? ' Booked tickets show the new times: tell those passengers if a time moves earlier.' : ''}`,
+      'STOPS_CHANGE_BOOKED',
+      { bookings: booked },
+    );
+  }
+
+  // Apply: removed stops (and their fares) go; kept stops are renumbered and updated in place; new stops are added.
+  if (removedIds.length) {
+    await client.query(`DELETE FROM fares WHERE from_stop_id = ANY ($1::int[]) OR to_stop_id = ANY ($1::int[])`, [removedIds]);
+    await client.query(`DELETE FROM route_stops WHERE id = ANY ($1::int[])`, [removedIds]);
+  }
+  // Stop numbers are unique per route: move the kept ones out of the way first.
+  await client.query(`UPDATE route_stops SET stop_order = stop_order + 1000 WHERE route_id = $1`, [id]);
+  for (const [i, s] of stops.entries()) {
+    const k = kept.find((o) => o.terminalId === s.terminalId);
+    if (k) {
+      await client.query(
+        `UPDATE route_stops SET stop_order = $2, minutes_from_origin = $3, stay_minutes = $4, km_from_origin = $5,
+                is_boarding_point = $6, is_dropping_point = $7
+         WHERE id = $1`,
+        [k.id, i + 1, s.minutesFromOrigin, s.stayMinutes, s.kmFromOrigin, s.isBoardingPoint, s.isDroppingPoint],
+      );
+    } else {
+      await client.query(
+        `INSERT INTO route_stops (route_id, terminal_id, stop_order, minutes_from_origin, stay_minutes, km_from_origin,
+                                  is_boarding_point, is_dropping_point)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [id, s.terminalId, i + 1, s.minutesFromOrigin, s.stayMinutes, s.kmFromOrigin, s.isBoardingPoint, s.isDroppingPoint],
+      );
+    }
+  }
+  const duration = stops[stops.length - 1].minutesFromOrigin;
+  await client.query(
+    `UPDATE routes SET destination_terminal_id = $2, est_duration_minutes = $3 WHERE id = $1`,
+    [id, stops[stops.length - 1].terminalId, duration],
+  );
+  // Trips not yet gone arrive at the new time (used when checking a bus is free).
+  const moved = await query(
+    `UPDATE trips SET arrival_at = departure_at + make_interval(mins => $2)
+     WHERE route_id = $1 AND status IN ('scheduled', 'delayed', 'boarding')
+       AND arrival_at IS DISTINCT FROM departure_at + make_interval(mins => $2)`,
+    [id, duration],
+    client,
+  );
+  return {
+    added: added.map((s) => cityOf.get(s.terminalId)),
+    removed: removed.map((o) => cityOf.get(o.terminalId)),
+    faresDeleted: faresGone,
+    bookingsOnRoute: booked,
+    tripsRetimed: moved.rowCount ?? 0,
+  };
+}
+
+/**
+ * Save the route's stop list.
+ *  - Same stops, new times / stays / km / Boards-Drops: updated in place (after bookings too; asked first when booked
+ *    tickets would show new times).
+ *  - Stops added (anywhere after the first) or unused stops removed: mergeStops above (after bookings too).
+ *  - Anything else (a new first stop, stops reordered): the whole list is replaced, only while no bookings use the
+ *    route. The route's fares belong to its old stops and are deleted with them: the request must say so (deleteFares).
  */
 router.put(
   '/:id/stops',
   ...admin,
   validate({
     params: idParam,
-    body: z.object({ stops: stopsArray, deleteFares: z.boolean().optional(), confirmTimesChange: z.boolean().optional() }).strict(),
+    body: z
+      .object({ stops: stopsArray, deleteFares: z.boolean().optional(), confirmTimesChange: z.boolean().optional(), confirmStopsChange: z.boolean().optional() })
+      .strict(),
   }),
   async (req, res) => {
     const { id } = req.valid.params;
-    const { stops, deleteFares, confirmTimesChange } = req.valid.body;
+    const { stops, deleteFares, confirmTimesChange, confirmStopsChange } = req.valid.body;
     let faresDeleted = 0;
     let timesOnly = null; // set when only times, stays, km or Boards/Drops changed: the stops are updated in place
+    let merged = null; // set when stops were added / removed in place (mergeStops)
     const route = await withTransaction(async (client) => {
       const exists = await one(`SELECT id FROM routes WHERE id = $1 FOR UPDATE`, [id], client);
       if (!exists) throw AppError.notFound('Route not found');
@@ -265,12 +402,24 @@ router.put(
         timesOnly = { old, bookingsShowingNewTimes: booked, tripsRetimed: moved.rowCount ?? 0 };
         return getRouteWithStops(id, client);
       }
+      // Stops added (after the first) or unused ones removed: in place, keeping everything that uses the kept stops.
+      merged = await mergeStops(client, { id, old, stops, deleteFares, confirmStopsChange });
+      if (merged) {
+        merged.old = old;
+        return getRouteWithStops(id, client);
+      }
       const used = await one(
         `SELECT EXISTS (SELECT 1 FROM bookings b JOIN route_stops rs ON rs.id = b.boarding_stop_id WHERE rs.route_id = $1) AS used`,
         [id],
         client,
       );
-      if (used.used) throw AppError.conflict('Stops cannot be replaced after bookings exist. Create a new route instead.');
+      if (used.used) {
+        throw AppError.conflict(
+          stops[0].terminalId !== old[0].terminalId
+            ? 'The first stop (where the bus starts) cannot change once tickets are sold: every trip\'s departure would move. Create a new route instead.'
+            : 'Stops that already have tickets keep their order. New stops can be added anywhere after the first stop; to change the order, create a new route.',
+        );
+      }
       faresDeleted = (await one(`SELECT count(*)::int AS n FROM fares WHERE route_id = $1`, [id], client)).n;
       if (faresDeleted && !deleteFares) {
         throw new AppError(
@@ -290,10 +439,13 @@ router.put(
     if (timesOnly) {
       const { old, ...counts } = timesOnly;
       await audit({ req, action: 'route.stops_update', entityType: 'route', entityId: id, oldData: { stops: old }, newData: { stops, ...counts } });
+    } else if (merged) {
+      const { old, ...change } = merged;
+      await audit({ req, action: 'route.stops_update', entityType: 'route', entityId: id, oldData: { stops: old }, newData: { stops, ...change } });
     } else {
       await audit({ req, action: 'route.stops_replace', entityType: 'route', entityId: id, newData: { stops, faresDeleted } });
     }
-    res.json({ data: route, inPlace: Boolean(timesOnly) });
+    res.json({ data: route, inPlace: Boolean(timesOnly || merged), added: merged?.added ?? [], removed: merged?.removed ?? [] });
   },
 );
 

@@ -1,7 +1,7 @@
 import { ZodError } from 'zod';
 import { AppError } from '../utils/AppError.js';
 import { env } from '../config/env.js';
-import { isConnectionError } from '../utils/dbErrors.js';
+import { isConnectionError, isNoAnswerError } from '../utils/dbErrors.js';
 
 // Friendly messages for known unique constraints.
 const UNIQUE_MESSAGES = {
@@ -72,6 +72,13 @@ export function errorHandler(err, req, res, _next) {
     appErr = new AppError(413, 'Request body too large', 'PAYLOAD_TOO_LARGE');
   } else if (err?.message === 'CORS_NOT_ALLOWED') {
     appErr = AppError.forbidden('Origin not allowed');
+  } else if (isNoAnswerError(err)) {
+    // No answer from the database in time: it is not known whether the last step was saved (logged in full below).
+    appErr = new AppError(
+      503,
+      'The system did not answer in time. Refresh and check whether it was saved before trying again.',
+      'NO_ANSWER',
+    );
   } else if (isConnectionError(err)) {
     // The database connection failed (network drop, pooler full, database restarting): temporary, not a bug in the
     // request. Answer "try again" instead of "Internal server error"; it is still logged in full below.

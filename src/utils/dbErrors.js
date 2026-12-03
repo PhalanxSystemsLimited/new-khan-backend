@@ -14,6 +14,18 @@ const PG_CODES = new Set(['57P01', '57P02', '57P03', '53300', '25P03']);
 // Messages from pg, pg-pool and the Supabase pooler that carry no useful code.
 const MESSAGE = /connection terminated|connection timeout|timeout exceeded when trying to connect|max clients reached|EMAXCONN|client has encountered a connection error|connection ended unexpectedly|server closed the connection/i;
 
+/**
+ * The database gave NO answer in time (pg's client-side query_timeout, 20 s: "Query read timeout"). Unlike a
+ * connection that failed before anything was sent, the outcome is unknown: the step may or may not have reached the
+ * database (for example a COMMIT). The answer must not invite a blind retry: check first, then try again.
+ * A statement that is merely slow is stopped earlier by statement_timeout (15 s, rolled back: 57014).
+ */
+export function isNoAnswerError(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (typeof err.message === 'string' && /query read timeout/i.test(err.message)) return true;
+  return err.cause && err.cause !== err ? isNoAnswerError(err.cause) : false;
+}
+
 export function isConnectionError(err) {
   if (!err || typeof err !== 'object') return false;
   const code = typeof err.code === 'string' ? err.code : '';
