@@ -5,6 +5,7 @@ import { validate } from '../../middleware/validate.js';
 import { requireAuth, requireRole, ADMIN_ROLES } from '../../middleware/auth.js';
 import { AppError } from '../../utils/AppError.js';
 import { audit } from '../../utils/audit.js';
+import { rebuildWebsite } from '../../utils/deployHook.js';
 
 /*
  * Website content edited from the admin panel. Each section replaces the matching block of text built into the
@@ -103,6 +104,7 @@ adminContentRouter.put(
       [key, JSON.stringify(value), req.user.id],
     );
     await audit({ req, action: 'content.update', entityType: 'site_content', entityId: key, oldData: old?.value ?? null, newData: value });
+    await rebuildWebsite(`content ${key} saved`);
     res.json({ data: row });
   },
 );
@@ -111,6 +113,9 @@ adminContentRouter.put(
 adminContentRouter.delete('/:key', validate({ params: keyParam }), async (req, res) => {
   const { key } = req.valid.params;
   const old = await one(`DELETE FROM site_content WHERE key = $1 RETURNING value`, [key]);
-  if (old) await audit({ req, action: 'content.reset', entityType: 'site_content', entityId: key, oldData: old.value });
+  if (old) {
+    await audit({ req, action: 'content.reset', entityType: 'site_content', entityId: key, oldData: old.value });
+    await rebuildWebsite(`content ${key} reset`);
+  }
   res.json({ data: { key, reset: Boolean(old) } });
 });

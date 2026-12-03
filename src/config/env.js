@@ -53,6 +53,9 @@ const schema = z.object({
 
   // Public URLs used to build payment return/cancel links.
   APP_URL: z.string().url().optional(), // the frontend, e.g. https://newkhan.com
+  // Vercel Deploy Hook of the FRONTEND project (Settings → Git → Deploy Hooks): called when Website content is saved
+  // in the admin panel, so the pre-rendered pages are rebuilt with it. Empty = off.
+  DEPLOY_HOOK_URL: z.union([z.literal(''), z.string().url()]).optional().default(''),
   API_PUBLIC_URL: z.string().url().optional(), // this API as the internet sees it, e.g. https://api.newkhan.com
 
   // Round Trip Report page opened by a voucher QR: false = staff must sign in (default), true = anyone with the link.
