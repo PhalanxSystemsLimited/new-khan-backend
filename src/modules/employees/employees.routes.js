@@ -1,9 +1,13 @@
 /**
  * Employee registration (IT/HR = admins).
- *   GET   /admin/employees                 list: search by ID, name, CNIC, phone; filter by designation, active
+ *   GET   /admin/employees                 list: search by ID, name, CNIC, phone; filter by department, designation, active
  *   GET   /admin/employees/next-code       the ID the next employee will get (only taken when saved)
- *   GET   /admin/employees/lists           departments, designations, licence types, issuing authorities
- *   POST  /admin/employees/lists/:list     add to a list;  PATCH /admin/employees/lists/:list/:id  rename, (de)activate
+ *   GET   /admin/employees/lists           departments, designations (each with its departmentId), licence types, authorities
+ *   POST  /admin/employees/lists/:list     add to a list (a designation with its departmentId);
+ *   PATCH /admin/employees/lists/:list/:id rename, (de)activate; a designation also { departmentId } to move it (409
+ *                                          DESIGNATION_MOVE with the count when employees have it, then confirmMove)
+ * Departments own their designations: an employee's department is their designation's (departmentOf). The same name
+ * may be a designation in two departments (a Clerk in Operations and in Accounts), never twice in one.
  *   GET   /admin/employees/team?kind=hostess|cashier   the Hostesses / Cashiers pages (same people, with their trips / reports)
  *   GET   /admin/employees/:id             one employee
  *   POST  /admin/employees                 register (the database assigns the ID)
@@ -86,7 +90,30 @@ function unique(err) {
   if (c.includes('cnic')) throw AppError.conflict('Another employee (or driver / conductor) already has this CNIC.');
   if (c.includes('user')) throw AppError.conflict('That login account is already linked to another employee.');
   if (c.includes('license') || c.includes('licence')) throw AppError.conflict('Another driver already has this licence no.');
+  if (c === 'designations_dept_name_uq') throw AppError.conflict('This department already has a designation with this name.');
+  if (c === 'departments_name_uq') throw AppError.conflict('A department with this name already exists.');
   throw AppError.conflict('This would duplicate another record.');
+}
+
+/**
+ * A designation belongs to one department (migration 2026-12-03-designation-departments.sql): an employee's
+ * department and designation go together. Returns the department to save: the designation's own. A department
+ * given with it must be that one (the form only offers the department's designations; this is the same rule on the
+ * server). The same name may be a designation in two departments (a Clerk in Operations and in Accounts).
+ */
+async function departmentOf(client, { departmentId, designationId }) {
+  const g = await one(
+    `SELECT g.name, g.department_id, d.name AS department FROM designations g JOIN departments d ON d.id = g.department_id WHERE g.id = $1`,
+    [designationId],
+    client,
+  );
+  if (!g) throw AppError.badRequest('Choose a designation.', [{ field: 'designationId', message: 'Choose a designation.' }]);
+  if (departmentId && departmentId !== g.departmentId) {
+    const d = await one(`SELECT name FROM departments WHERE id = $1`, [departmentId], client);
+    const msg = `${g.name} is a designation of ${g.department}, not of ${d?.name ?? 'that department'}. Choose one of this department's designations.`;
+    throw AppError.badRequest(msg, [{ field: 'designationId', message: msg }]);
+  }
+  return g.departmentId;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -147,6 +174,7 @@ adminEmployeesRouter.get(
     query: pagination
       .extend({
         q: z.string().trim().max(60).optional(),
+        departmentId: intId.optional(),
         designationId: intId.optional(),
         status: z.enum(['active', 'left', 'all']).default('active'),
         expiring: z.enum(['true']).optional(),
@@ -159,10 +187,11 @@ adminEmployeesRouter.get(
                           OR e.cnic LIKE '%' || $1 || '%' OR e.phone LIKE '%' || $1 || '%')
                      AND ($2::int IS NULL OR e.designation_id = $2)
                      AND ($3::text = 'all' OR ($3::text = 'active') = e.is_active)
-                     AND (NOT $4::boolean OR (e.licence_expiry < CURRENT_DATE + 30 OR e.cnic_expiry < CURRENT_DATE + 30 OR e.cnic IS NULL))`;
-    const params = [q.q || null, q.designationId ?? null, q.status, Boolean(q.expiring)];
+                     AND (NOT $4::boolean OR (e.licence_expiry < CURRENT_DATE + 30 OR e.cnic_expiry < CURRENT_DATE + 30 OR e.cnic IS NULL))
+                     AND ($5::int IS NULL OR e.department_id = $5)`;
+    const params = [q.q || null, q.designationId ?? null, q.status, Boolean(q.expiring), q.departmentId ?? null];
     const total = (await one(`SELECT count(*)::int AS n FROM employees e ${where}`, params)).n;
-    const { rows } = await query(`${SELECT} ${where} ORDER BY e.employee_code LIMIT $5 OFFSET $6`, [...params, q.limit, (q.page - 1) * q.limit]);
+    const { rows } = await query(`${SELECT} ${where} ORDER BY e.employee_code LIMIT $6 OFFSET $7`, [...params, q.limit, (q.page - 1) * q.limit]);
     const warn = await one(
       `SELECT count(*) FILTER (WHERE licence_expiry < CURRENT_DATE + 30)::int AS licences,
               count(*) FILTER (WHERE cnic_expiry < CURRENT_DATE + 30)::int AS cnics,
@@ -191,22 +220,35 @@ const listParam = z.enum(Object.keys(LISTS));
 adminEmployeesRouter.get('/lists', async (_req, res) => {
   const [departments, designations, licenceTypes, authorities] = await Promise.all([
     query(`SELECT id, name, sort_order, is_active FROM departments ORDER BY sort_order, name`),
-    query(`SELECT id, name, crew, suggested_role, sort_order, is_active FROM designations ORDER BY sort_order, name`),
+    query(`SELECT id, name, department_id, crew, suggested_role, sort_order, is_active FROM designations ORDER BY sort_order, name`),
     query(`SELECT id, name, sort_order, is_active FROM licence_types ORDER BY sort_order, name`),
     query(`SELECT id, name, sort_order, is_active FROM licence_authorities ORDER BY sort_order, name`),
   ]);
   res.json({ data: { departments: departments.rows, designations: designations.rows, licenceTypes: licenceTypes.rows, authorities: authorities.rows } });
 });
 
-adminEmployeesRouter.post('/lists/:list', validate({ params: z.object({ list: listParam }).strict(), body: z.object({ name: text(1, 80) }).strict() }), async (req, res) => {
+// A designation is added to a department (departmentId); the other lists take a name only.
+adminEmployeesRouter.post('/lists/:list', validate({ params: z.object({ list: listParam }).strict(), body: z.object({ name: text(1, 80), departmentId: intId.optional() }).strict() }), async (req, res) => {
   const { table, max } = LISTS[req.valid.params.list];
-  if (req.valid.body.name.length > max) throw AppError.badRequest(`At most ${max} characters`);
+  const { name, departmentId } = req.valid.body;
+  if (name.length > max) throw AppError.badRequest(`At most ${max} characters`);
+  const isDesignation = table === 'designations';
+  if (isDesignation && !departmentId) throw AppError.badRequest('Choose the department this designation belongs to.');
+  if (!isDesignation && departmentId) throw AppError.badRequest('Only a designation belongs to a department.');
   const row = await withTransaction(async (client) => {
-    const r = await one(
-      `INSERT INTO ${table} (name, sort_order) VALUES ($1, (SELECT COALESCE(max(sort_order), 0) + 1 FROM ${table})) RETURNING *`,
-      [req.valid.body.name],
-      client,
-    );
+    if (isDesignation && !(await one(`SELECT id FROM departments WHERE id = $1`, [departmentId], client))) throw AppError.badRequest('Unknown department');
+    const r = isDesignation
+      ? await one(
+          `INSERT INTO designations (name, department_id, sort_order)
+           VALUES ($1, $2, (SELECT COALESCE(max(sort_order), 0) + 1 FROM designations)) RETURNING *`,
+          [name, departmentId],
+          client,
+        )
+      : await one(
+          `INSERT INTO ${table} (name, sort_order) VALUES ($1, (SELECT COALESCE(max(sort_order), 0) + 1 FROM ${table})) RETURNING *`,
+          [name],
+          client,
+        );
     await audit({ req, client, action: `${table}.create`, entityType: 'employee_list', entityId: `${table}:${r.id}`, newData: r });
     return r;
   }).catch(unique);
@@ -217,19 +259,47 @@ adminEmployeesRouter.patch(
   '/lists/:list/:id',
   validate({
     params: z.object({ list: listParam, id: intId }).strict(),
-    body: z.object({ name: text(1, 80).optional(), isActive: z.boolean().optional(), sortOrder: z.number().int().min(0).max(999).optional() }).strict(),
+    body: z
+      .object({
+        name: text(1, 80).optional(),
+        isActive: z.boolean().optional(),
+        sortOrder: z.number().int().min(0).max(999).optional(),
+        // Designations only: move to another department. Employees who have the designation move with it, after the
+        // admin confirmed (confirmMove) the count.
+        departmentId: intId.optional(),
+        confirmMove: z.boolean().optional(),
+      })
+      .strict(),
   }),
   async (req, res) => {
     const { table } = LISTS[req.valid.params.list];
     const b = req.valid.body;
+    if (b.departmentId && table !== 'designations') throw AppError.badRequest('Only a designation belongs to a department.');
     const row = await withTransaction(async (client) => {
       const before = await one(`SELECT * FROM ${table} WHERE id = $1 FOR UPDATE`, [req.valid.params.id], client);
       if (!before) throw AppError.notFound('Not found');
+      let moved = 0;
+      if (b.departmentId && b.departmentId !== before.departmentId) {
+        const dept = await one(`SELECT name FROM departments WHERE id = $1`, [b.departmentId], client);
+        if (!dept) throw AppError.badRequest('Unknown department');
+        const n = (await one(`SELECT count(*)::int AS n FROM employees WHERE designation_id = $1`, [before.id], client)).n;
+        if (n && !b.confirmMove) {
+          throw new AppError(
+            409,
+            `${n} employee${n === 1 ? ' has' : 's have'} the designation ${before.name}. ${n === 1 ? 'They move' : 'They all move'} to ${dept.name} with it.`,
+            'DESIGNATION_MOVE',
+            { employees: n },
+          );
+        }
+        await client.query(`UPDATE designations SET department_id = $2 WHERE id = $1`, [before.id, b.departmentId]);
+        moved = (await query(`UPDATE employees SET department_id = $2 WHERE designation_id = $1`, [before.id, b.departmentId], client)).rowCount ?? 0;
+      }
       const r = await one(
         `UPDATE ${table} SET name = COALESCE($2, name), is_active = COALESCE($3, is_active), sort_order = COALESCE($4, sort_order) WHERE id = $1 RETURNING *`,
         [before.id, b.name ?? null, b.isActive ?? null, b.sortOrder ?? null],
         client,
       );
+      if (moved) r.employeesMoved = moved;
       await audit({ req, client, action: `${table}.update`, entityType: 'employee_list', entityId: `${table}:${before.id}`, oldData: before, newData: b });
       return r;
     }).catch(unique);
@@ -293,6 +363,8 @@ adminEmployeesRouter.post('/', validate({ body: createSchema }), async (req, res
   const b = req.valid.body;
   if (!b.cnic) throw cnicRequired();
   const made = await withTransaction(async (client) => {
+    // The department is the designation's (checked against the one chosen).
+    b.departmentId = await departmentOf(client, { departmentId: b.departmentId, designationId: b.designationId });
     const fields = Object.keys(COLS).filter((k) => b[k] !== undefined);
     const cols = fields.map((k) => COLS[k]);
     const values = fields.map((k) => b[k]);
@@ -319,6 +391,12 @@ adminEmployeesRouter.patch('/:id', validate({ params: idParam, body: updateSchem
     // A CNIC cannot be removed; an employee without one gets it on this edit (a change that leaves it out, like
     // marking someone as left, still works).
     if (b.cnic === null) throw cnicRequired();
+    // Department and designation go together: a new designation brings its department; a new department needs one
+    // of its designations. (An older record without a designation can still be given a department on its own.)
+    if (b.designationId !== undefined || b.departmentId !== undefined) {
+      const designationId = b.designationId ?? before.designationId;
+      if (designationId) b.departmentId = await departmentOf(client, { departmentId: b.departmentId ?? null, designationId });
+    }
     const fields = Object.keys(COLS).filter((k) => b[k] !== undefined);
     if (!fields.length) throw AppError.badRequest('Nothing to change');
     await client.query(

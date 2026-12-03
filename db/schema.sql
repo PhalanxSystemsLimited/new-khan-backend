@@ -1484,13 +1484,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS departments_name_uq ON departments (lower(name
 CREATE TABLE IF NOT EXISTS designations (
     id              SERIAL PRIMARY KEY,
     name            VARCHAR(60) NOT NULL,
+    department_id   INT NOT NULL REFERENCES departments(id) ON DELETE RESTRICT,  -- the department it belongs to
     crew            VARCHAR(12),
     suggested_role  VARCHAR(20),
     sort_order      SMALLINT NOT NULL DEFAULT 0,
     is_active       BOOLEAN NOT NULL DEFAULT TRUE,
     CONSTRAINT designations_crew_valid CHECK (crew IS NULL OR crew IN ('driver', 'conductor', 'hostess', 'cashier'))
 );
-CREATE UNIQUE INDEX IF NOT EXISTS designations_name_uq ON designations (lower(name));
+-- The same name may be a designation in two departments (a Clerk in Operations and in Accounts), not twice in one.
+CREATE UNIQUE INDEX IF NOT EXISTS designations_dept_name_uq ON designations (department_id, lower(name));
+CREATE INDEX IF NOT EXISTS designations_department_idx ON designations (department_id, sort_order);
 
 CREATE TABLE IF NOT EXISTS licence_types (
     id          SERIAL PRIMARY KEY,
@@ -1510,7 +1513,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS licence_authorities_name_uq ON licence_authori
 
 INSERT INTO departments (name, sort_order) VALUES ('Operational Staff', 1) ON CONFLICT DO NOTHING;
 
-INSERT INTO designations (name, crew, suggested_role, sort_order) VALUES
+INSERT INTO designations (name, crew, suggested_role, sort_order, department_id)
+SELECT v.name, v.crew, v.suggested_role, v.sort_order, (SELECT id FROM departments WHERE lower(name) = 'operational staff')
+FROM (VALUES
     ('GM', NULL, 'manager', 1),
     ('AGM', NULL, 'manager', 2),
     ('Stand Manager (SM)', NULL, 'manager', 3),
@@ -1522,6 +1527,7 @@ INSERT INTO designations (name, crew, suggested_role, sort_order) VALUES
     ('Conductor / Fare Collector', 'conductor', 'conductor', 8),
     ('Hostess', 'hostess', NULL, 9),
     ('Cashier', 'cashier', 'agent', 10)
+) AS v(name, crew, suggested_role, sort_order)
 ON CONFLICT DO NOTHING;
 
 INSERT INTO licence_types (name, sort_order) VALUES
