@@ -2,8 +2,10 @@
  * The conductor's screen (meeting notes 13, 14, 29, 35):
  *   GET  /conductor/voucher/:no               open the trip of a voucher number: seat map, passengers, stops
  *   POST /conductor/trips/:tripId/passengers  book a road passenger on an empty seat (fare typed in, or free)
- *   POST /conductor/tickets/:ticketId/no-show passenger did not travel, with a note
- *   POST /conductor/tickets/:ticketId/load-slips  extra load paid on the bus (an LD slip on the passenger's booking)
+ *   POST /conductor/tickets/:ticketId/no-show passenger did not travel, with a note: the seat is free for the
+ *                                             terminals ahead (only once the bus has left the passenger's terminal)
+ *   POST /conductor/tickets/:ticketId/travelled  undo that: the passenger is on the bus (while the seat is unsold)
+ *   POST /conductor/tickets/:ticketId/load-slips  extra load paid on the bus by a road passenger (an LD slip on the booking)
  * Who may use it: the trip's conductor (their login is linked on the Conductors page), the trip's stand-in staff
  * member, and managers and admins for any trip.
  */
@@ -66,6 +68,9 @@ async function tripView(tripId, user) {
   const from = await lastVoucherStop(tripId, stops);
   const loads = await slipsOfTrip(tripId); // booking id -> its active extra load slips
   const loadSlipsOn = Boolean(await loadSlipsReady());
+  const left = new Set(vouchers.rows.map((v) => v.boardingStopId)); // terminals the bus has left
+  const manager = MANAGER_ROLES.includes(user.role);
+  const open = !['arrived', 'cancelled'].includes(trip.status) || manager; // who travelled can still be changed
   const passengerOf = (t) => ({
     ticketId: t.id,
     name: t.passengerName,
@@ -78,13 +83,19 @@ async function tripView(tripId, user) {
     isFree: t.isFree,
     status: t.status,
     paid: ['confirmed', 'boarded'].includes(t.status),
+    // Boarding check: green = boarded, red = did not travel, grey = boards at a terminal the bus has not left yet.
+    // Paid passengers are marked boarded when their terminal generates its voucher.
+    boarding: t.status === 'no_show' ? 'no_show' : t.status === 'boarded' ? 'boarded' : 'waiting',
+    boardsLater: !left.has(t.boardingStopId),
+    canMarkNoShow: open && ['confirmed', 'boarded'].includes(t.status) && (left.has(t.boardingStopId) || manager),
     onRoad: t.channel === 'on_road',
     noShowNote: t.noShowNote,
     pnr: t.pnr,
     bookingId: t.bookingId,
     // Extra load: the booking's slips (one booking can be a family on several seats).
     loadSlips: loads.get(t.bookingId) ?? [],
-    canAddLoad: loadSlipsOn && Boolean(from) && !['arrived', 'cancelled'].includes(trip.status)
+    // Only for road passengers: a terminal's passengers pay for extra load at the counter.
+    canAddLoad: loadSlipsOn && Boolean(from) && !['arrived', 'cancelled'].includes(trip.status) && t.channel === 'on_road'
       && ['confirmed', 'boarded'].includes(t.status) && t.bookingStatus === 'confirmed',
   });
   return {
@@ -105,11 +116,12 @@ async function tripView(tripId, user) {
       : null,
     seats: seats.rows.map((s) => {
       const t = tickets.rows.find((x) => x.seatId === s.id && x.status !== 'no_show');
-      const noShow = tickets.rows.find((x) => x.seatId === s.id && x.status === 'no_show');
+      const noShow = tickets.rows.findLast((x) => x.seatId === s.id && x.status === 'no_show');
       return {
         seatId: s.id, seatNumber: s.seatNumber, rowNo: s.rowNo, colNo: s.colNo, deck: s.deck, kind: s.kind, bookable: s.isBookable && s.kind !== 'driver' && s.kind !== 'blocked',
         passenger: t ? passengerOf(t) : null,
-        noShow: noShow ? passengerOf(noShow) : null,
+        // Undo "did not travel" only while the seat has not been sold again.
+        noShow: noShow ? { ...passengerOf(noShow), canUndo: open && !t && ['confirmed', 'completed'].includes(noShow.bookingStatus) } : null,
       };
     }),
     passengers: tickets.rows.map(passengerOf).sort((a, b) => a.toStopOrder - b.toStopOrder),
@@ -190,6 +202,8 @@ router.post(
         );
       }
       await client.query(`UPDATE bookings SET status = 'confirmed' WHERE id = $1`, [booking.id]);
+      // Added on the bus, so already on board.
+      await client.query(`UPDATE tickets SET status = 'boarded', boarded_at = now() WHERE id = $1 AND status = 'confirmed'`, [ticket.id]);
       await audit({ req, client, action: 'conductor.road_passenger', entityType: 'trip', entityId: tripId, newData: { ticketId: ticket.id, pnr: booking.pnr, from: from.city, to: to.city, fare, free: b.free } });
       return { ticketId: ticket.id, pnr: booking.pnr };
     });
@@ -216,6 +230,12 @@ router.post(
         throw AppError.unprocessable(`This trip is ${lock.status}. A manager or admin can still correct who travelled.`);
       }
       if (!['confirmed', 'boarded'].includes(t.status)) throw AppError.unprocessable('Only a paid passenger can be marked as not travelled.');
+      // Only once the bus has left the passenger's terminal (its voucher is generated): before that they may still
+      // come, and freeing the seat early would let it be sold under them. A manager or admin can still correct it.
+      const stop = await boardingStopOf(t.id, client);
+      if (!stop.hasLeft && !MANAGER_ROLES.includes(req.user.role)) {
+        throw AppError.unprocessable(`This passenger boards at ${stop.city}. Mark them once the bus has left ${stop.city} (its voucher is generated).`);
+      }
       await client.query(`UPDATE tickets SET status = 'no_show', no_show_note = $2 WHERE id = $1`, [t.id, req.valid.body.note]);
       await audit({ req, client, action: 'conductor.no_show', entityType: 'trip', entityId: t.tripId, newData: { ticketId: t.id, note: req.valid.body.note } });
       return { ticketId: t.id };
@@ -223,6 +243,63 @@ router.post(
     res.json({ data: out });
   },
 );
+
+/** Undo "did not travel": the passenger is on the bus after all. Only while their seat has not been sold again. */
+router.post(
+  '/tickets/:ticketId/travelled',
+  validate({ params: z.object({ ticketId: uuid }).strict() }),
+  async (req, res) => {
+    const out = await withTransaction(async (client) => {
+      const found = await one(`SELECT trip_id FROM tickets WHERE id = $1`, [req.valid.params.ticketId], client);
+      if (!found) throw AppError.notFound('Passenger not found');
+      // The same lock as sales, so the seat cannot be sold at a counter at the same moment.
+      const lock = await one(`SELECT id, status FROM trips WHERE id = $1 FOR UPDATE`, [found.tripId], client);
+      const t = await one(
+        `SELECT tk.id, tk.trip_id, tk.seat_id, tk.status, tk.no_show_note, bk.status::text AS booking_status, ls.seat_number
+         FROM tickets tk JOIN bookings bk ON bk.id = tk.booking_id JOIN layout_seats ls ON ls.id = tk.seat_id
+         WHERE tk.id = $1 FOR UPDATE OF tk`,
+        [req.valid.params.ticketId],
+        client,
+      );
+      const loaded = await loadTrip(t.tripId, client);
+      assertTripAccess(req.user, loaded.trip);
+      if (['arrived', 'cancelled'].includes(lock.status) && !MANAGER_ROLES.includes(req.user.role)) {
+        throw AppError.unprocessable(`This trip is ${lock.status}. A manager or admin can still correct who travelled.`);
+      }
+      if (t.status !== 'no_show') throw AppError.unprocessable('This passenger is not marked as "did not travel".');
+      if (!['confirmed', 'completed'].includes(t.bookingStatus)) throw AppError.unprocessable(`This booking is ${t.bookingStatus}.`);
+      const other = await one(
+        `SELECT tk.passenger_name, s.name AS city
+         FROM tickets tk JOIN bookings bk ON bk.id = tk.booking_id
+         JOIN route_stops rs ON rs.id = bk.boarding_stop_id JOIN terminals tm ON tm.id = rs.terminal_id JOIN cities s ON s.id = tm.city_id
+         WHERE tk.trip_id = $1 AND tk.seat_id = $2 AND tk.status IN ${ACTIVE}`,
+        [t.tripId, t.seatId],
+        client,
+      );
+      if (other) {
+        throw AppError.conflict(`Seat ${t.seatNumber} has been sold again at ${other.city} to ${other.passengerName}. Sort the seats out on the bus; this cannot be undone here.`);
+      }
+      await client.query(`UPDATE tickets SET status = 'boarded', boarded_at = COALESCE(boarded_at, now()), no_show_note = NULL WHERE id = $1`, [t.id]);
+      await audit({ req, client, action: 'conductor.travelled', entityType: 'trip', entityId: t.tripId, oldData: { ticketId: t.id, note: t.noShowNote }, newData: { ticketId: t.id, status: 'boarded' } });
+      return { ticketId: t.id };
+    });
+    res.json({ data: out });
+  },
+);
+
+/** The passenger's boarding terminal, and whether the bus has left it (its voucher is generated). */
+async function boardingStopOf(ticketId, client) {
+  return one(
+    `SELECT c.name AS city,
+            EXISTS (SELECT 1 FROM trip_vouchers v WHERE v.trip_id = tk.trip_id AND v.boarding_stop_id = bk.boarding_stop_id
+                    AND v.status IN ('generated', 'replaced')) AS has_left
+     FROM tickets tk JOIN bookings bk ON bk.id = tk.booking_id
+     JOIN route_stops rs ON rs.id = bk.boarding_stop_id JOIN terminals tm ON tm.id = rs.terminal_id JOIN cities c ON c.id = tm.city_id
+     WHERE tk.id = $1`,
+    [ticketId],
+    client,
+  );
+}
 
 /** Extra load paid on the bus: an LD slip on the passenger's booking (the cash stays with the conductor). */
 router.post(

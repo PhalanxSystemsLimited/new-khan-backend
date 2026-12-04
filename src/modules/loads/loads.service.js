@@ -290,11 +290,12 @@ async function assertConductorOf(client, tripId, user) {
   return t;
 }
 
-/** Conductor: a slip on a passenger of his trip, after the bus has left its first terminal and before it arrives. */
+/** Conductor: a slip on a road passenger he booked on his trip, after the bus has left its first terminal and before
+ * it arrives. Passengers from a terminal pay for extra load at the counter. */
 export async function addConductorSlip(client, { ticketId, user, ...data }) {
   if (!(await loadSlipsReady(client))) throw NOT_READY();
   const tk = await one(
-    `SELECT tk.trip_id, tk.booking_id, tk.status::text AS ticket_status, bk.status::text AS booking_status
+    `SELECT tk.trip_id, tk.booking_id, tk.status::text AS ticket_status, bk.status::text AS booking_status, bk.channel::text AS channel
      FROM tickets tk JOIN bookings bk ON bk.id = tk.booking_id WHERE tk.id = $1`,
     [ticketId],
     client,
@@ -305,6 +306,9 @@ export async function addConductorSlip(client, { ticketId, user, ...data }) {
   if (['cancelled', 'arrived'].includes(t.status)) throw AppError.unprocessable(`This trip is ${t.status}.`);
   if (!['confirmed', 'boarded'].includes(tk.ticketStatus) || tk.bookingStatus !== 'confirmed') {
     throw AppError.unprocessable('This passenger has no paid ticket on the bus.');
+  }
+  if (tk.channel !== 'on_road') {
+    throw AppError.unprocessable('Extra load for passengers from a terminal is charged at the counter. On the bus, add it only for road passengers.');
   }
   const stage = await lastLeftStop(client, tk.tripId, t.routeId);
   if (!stage) throw AppError.unprocessable('Extra load is added on the bus once the first terminal has generated its voucher. Before that, the counter adds it.');

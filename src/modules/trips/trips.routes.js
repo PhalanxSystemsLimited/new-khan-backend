@@ -558,7 +558,9 @@ router.patch(
 
       let affectedBookings = 0;
       if (b.status === 'cancelled') {
-        // Cancel every live booking; paid ones get a full refund request.
+        // Cancel every live booking; paid ones get a full refund request. Boarded passengers' seats are released
+        // here (the booking trigger only releases held / reserved / confirmed ones).
+        await client.query(`UPDATE tickets SET status = 'cancelled' WHERE trip_id = $1 AND status = 'boarded'`, [id]);
         const { rows: bookings } = await query(
           `UPDATE bookings SET status = 'cancelled', cancel_reason = 'Trip cancelled by operator'
            WHERE trip_id = $1 AND status IN ('pending', 'confirmed') RETURNING id`,

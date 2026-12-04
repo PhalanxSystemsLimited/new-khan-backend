@@ -426,6 +426,11 @@ async function refundQuote(client, booking) {
   };
 }
 
+/** Passengers are marked boarded when the bus leaves their terminal; cancelling the booking frees those seats too. */
+export async function releaseBoarded(client, bookingId) {
+  await client.query(`UPDATE tickets SET status = 'cancelled' WHERE booking_id = $1 AND status = 'boarded'`, [bookingId]);
+}
+
 async function lockBookingWithTrip(client, id) {
   return one(
     `SELECT bk.id, bk.pnr, bk.user_id, bk.status, bk.holder_cnic, bk.contact_phone, bk.total_amount,
@@ -479,7 +484,8 @@ export async function cancelBooking(id, user, reason) {
       }
     }
 
-    // Trigger bookings_status_change releases all seats.
+    // Trigger bookings_status_change releases all seats (boarded ones here: the trigger leaves them alone).
+    await releaseBoarded(client, bk.id);
     await client.query(`UPDATE bookings SET status = 'cancelled', cancel_reason = $2 WHERE id = $1`, [
       bk.id,
       reason ?? null,
@@ -664,7 +670,8 @@ export async function counterCancel(id, staff, { cnic, code, reason }) {
     }
     if (codeId) await client.query(`UPDATE refund_codes SET used_at = now() WHERE id = $1`, [codeId]);
 
-    // Trigger bookings_status_change releases all seats.
+    // Trigger bookings_status_change releases all seats (boarded ones here: the trigger leaves them alone).
+    await releaseBoarded(client, bk.id);
     await client.query(`UPDATE bookings SET status = 'cancelled', cancel_reason = $2 WHERE id = $1`, [bk.id, note]);
     return { booking: await getBookingDetail(bk.id, client), refund, refundHow: how, identityCheck };
   });

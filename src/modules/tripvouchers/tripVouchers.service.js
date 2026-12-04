@@ -283,6 +283,15 @@ export async function generateVoucher(client, { tripId, boardingStopId, loadAmou
     generatedBy: user.id,
     generatedByName: user.fullName || user.email || 'Staff',
   });
+  // The bus leaves this terminal: its paid passengers are on board. The conductor then only marks the ones whose
+  // seat is empty as "did not travel" (which frees the seat for the terminals ahead).
+  await client.query(
+    `UPDATE tickets tk SET status = 'boarded', boarded_at = now()
+     FROM bookings bk
+     WHERE bk.id = tk.booking_id AND tk.trip_id = $1 AND bk.boarding_stop_id = $2
+       AND tk.status = 'confirmed' AND bk.status = 'confirmed'`,
+    [tripId, boardingStopId],
+  );
   const cargoList = cargoReady
     ? await closeListForVoucher(client, { tripId, stopId: boardingStopId, voucher, busNo: trip.registrationNo, stopCity: stop.city, user })
     : null;
