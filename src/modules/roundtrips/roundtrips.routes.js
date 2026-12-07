@@ -664,7 +664,7 @@ reportSettingsRouter.delete('/offroute-defaults/:id', validate({ params: z.objec
 // ---- Fixed deductions per terminal (Adda, loader, cleaner...), copied onto each terminal voucher ----
 reportSettingsRouter.get('/terminal-deductions', async (_req, res) => {
   const [terminals, categories, amounts] = await Promise.all([
-    query(`SELECT t.id, c.name AS city, t.name, t.code, t.is_active FROM terminals t JOIN cities c ON c.id = t.city_id ORDER BY c.name, t.name`),
+    query(`SELECT t.id, c.name AS city, t.name, t.code, t.is_active FROM terminals t JOIN cities c ON c.id = t.city_id WHERE NOT t.is_stop_only ORDER BY c.name, t.name`),
     query(`SELECT id, name, sort_order, is_active FROM onroute_categories ORDER BY sort_order, name`),
     query(`SELECT d.id, d.terminal_id, d.category_id, d.amount, d.updated_at, u.full_name AS updated_by_name
            FROM terminal_deductions d LEFT JOIN users u ON u.id = d.updated_by`),
@@ -687,7 +687,7 @@ reportSettingsRouter.put(
           `SELECT t.id, c.name || ' · ' || t.name AS label, d.amount AS before
            FROM terminals t JOIN cities c ON c.id = t.city_id
            LEFT JOIN terminal_deductions d ON d.terminal_id = t.id AND d.category_id = $1
-           WHERE t.is_active
+           WHERE t.is_active AND NOT t.is_stop_only
            ORDER BY c.name, t.name
            FOR UPDATE OF t`,
           [b.categoryId],

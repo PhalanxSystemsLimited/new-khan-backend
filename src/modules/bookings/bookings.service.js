@@ -201,12 +201,17 @@ export async function createBooking(user, input) {
       throw AppError.unprocessable('Booking is closed for this trip');
     }
     const stop = await one(
-      `SELECT rs.minutes_from_origin, rs.terminal_id, c.name AS city FROM route_stops rs JOIN terminals tm ON tm.id = rs.terminal_id
+      `SELECT rs.minutes_from_origin, rs.terminal_id, rs.is_boarding_point, c.name AS city FROM route_stops rs JOIN terminals tm ON tm.id = rs.terminal_id
        JOIN cities c ON c.id = tm.city_id WHERE rs.id = $1 AND rs.route_id = $2`,
       [input.boardingStopId, trip.routeId],
       client,
     );
     if (!stop) throw AppError.badRequest('That boarding terminal is not on this trip.');
+    // A stop where passengers only get off (a qasba has no counter): tickets are not sold from it. The conductor
+    // adds passengers picked up there as road passengers.
+    if (!stop.isBoardingPoint) throw AppError.badRequest(`Tickets are not sold from ${stop.city}: passengers only get off there.`);
+    const drop = await one(`SELECT is_dropping_point FROM route_stops WHERE id = $1 AND route_id = $2`, [input.droppingStopId, trip.routeId], client);
+    if (!drop?.isDroppingPoint) throw AppError.badRequest('Passengers do not get off at that stop on this route.');
     // Counter staff sell seats that board at their OWN terminal: the cash they take is counted on that terminal's
     // voucher. (Their screens only offer those buses; this is the same rule on the server.) Managers and admins: anywhere.
     if (user.role === 'agent' && stop.terminalId !== user.terminalId) {

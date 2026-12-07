@@ -138,8 +138,8 @@ router.patch(
     if (role === 'agent' && !terminalId) throw AppError.badRequest('Choose the terminal this counter staff member works at.');
     if (role === 'cargo' && !terminalId) throw AppError.badRequest('Choose the terminal this cargo staff member works at.');
     if (terminalId) {
-      const t = await one(`SELECT id FROM terminals WHERE id = $1 AND is_active`, [terminalId]);
-      if (!t) throw AppError.badRequest('Terminal not found or inactive');
+      const t = await one(`SELECT id FROM terminals WHERE id = $1 AND is_active AND NOT is_stop_only`, [terminalId]);
+      if (!t) throw AppError.badRequest('Terminal not found or inactive (a stop-only town has no terminal)');
     }
 
     const user = await one(`UPDATE users SET role = $2, terminal_id = $3 WHERE id = $1 RETURNING ${PROFILE_COLUMNS}`, [id, role, terminalId]);

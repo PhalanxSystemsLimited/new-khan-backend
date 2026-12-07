@@ -37,7 +37,7 @@ homeRouter.get(
     const own = TERMINAL_ROLES.includes(req.user.role);
     const terminalId = own ? req.user.terminalId : req.valid.query.terminalId ?? req.user.terminalId;
     if (!terminalId) throw AppError.badRequest(own ? 'Your account has no terminal. Ask an admin to set one.' : 'Choose a terminal.');
-    const terminal = await one(`SELECT t.id, t.name, c.name AS city FROM terminals t JOIN cities c ON c.id = t.city_id WHERE t.id = $1`, [terminalId]);
+    const terminal = await one(`SELECT t.id, t.name, c.name AS city FROM terminals t JOIN cities c ON c.id = t.city_id WHERE t.id = $1 AND NOT t.is_stop_only`, [terminalId]);
     if (!terminal) throw AppError.notFound('Terminal not found');
 
     const confirmed = await confirmedSql('t');

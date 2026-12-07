@@ -70,9 +70,10 @@ cargoRouter.get('/setup', async (req, res) => {
     ),
     query(
       `SELECT t.id, t.name, t.city_id, c.name AS city_name, t.address, t.phone FROM terminals t JOIN cities c ON c.id = t.city_id
-       WHERE t.is_active AND c.is_active ORDER BY c.name, t.name`,
+       WHERE t.is_active AND c.is_active AND NOT t.is_stop_only ORDER BY c.name, t.name`,
     ),
-    query(`SELECT id, name FROM cities WHERE is_active ORDER BY name`),
+    // Cargo goes terminal to terminal: a stop-only town (qasba) has none, so it gets no cargo rates.
+    query(`SELECT c.id, c.name FROM cities c WHERE c.is_active AND NOT EXISTS (SELECT 1 FROM terminals t WHERE t.city_id = c.id AND t.is_stop_only) ORDER BY c.name`),
   ]);
   res.set('Cache-Control', 'no-store');
   res.json({

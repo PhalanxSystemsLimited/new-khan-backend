@@ -378,7 +378,7 @@ export async function slipForPrint(id, user, client) {
   );
   const { rows: names } = await query(
     `SELECT tk.passenger_name AS name, ls.seat_number AS seat FROM tickets tk JOIN layout_seats ls ON ls.id = tk.seat_id
-     WHERE tk.booking_id = $1 AND tk.status IN ('confirmed', 'boarded') ORDER BY tk.created_at`,
+     WHERE tk.booking_id = $1 AND tk.status IN ('confirmed', 'boarded', 'dropped_off') ORDER BY tk.created_at`,
     [s.bookingId],
     client,
   );

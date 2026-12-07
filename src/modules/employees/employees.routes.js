@@ -464,6 +464,9 @@ adminEmployeesRouter.patch(
         if (u.role === 'super_admin') throw AppError.forbidden('A super admin account cannot be linked here.');
         if (newRole === 'agent' && !terminalId) throw AppError.badRequest('Choose the terminal this counter staff member works at.');
         if (newRole === 'cargo' && !terminalId) throw AppError.badRequest('Choose the terminal this cargo staff member works at.');
+        if (terminalId && !(await one(`SELECT id FROM terminals WHERE id = $1 AND NOT is_stop_only`, [terminalId], client))) {
+          throw AppError.badRequest('Choose a terminal (a stop-only town has no terminal).');
+        }
         await client.query(`UPDATE users SET role = $2, terminal_id = $3 WHERE id = $1`, [
           userId, newRole, ['agent', 'cargo', 'manager'].includes(newRole) ? terminalId ?? null : null,
         ]);

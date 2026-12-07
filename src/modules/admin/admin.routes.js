@@ -65,7 +65,9 @@ router.get('/routes/:id', validate({ params: idParam }), async (req, res) => {
 router.get('/locations', async (_req, res) => {
   const cities = await query(`SELECT id, name, province, country, is_active FROM cities ORDER BY name`);
   const terminals = await query(
-    `SELECT t.id, t.city_id, c.name AS city_name, t.name, t.code, t.address, t.phone, t.latitude, t.longitude, t.is_active, t.is_origin
+    // is_stop_only: a qasba's hidden stop point (on routes only; never a staff, cargo or voucher terminal).
+    `SELECT t.id, t.city_id, c.name AS city_name, t.name, t.code, t.address, t.phone, t.latitude, t.longitude, t.is_active, t.is_origin,
+            t.is_stop_only
      FROM terminals t JOIN cities c ON c.id = t.city_id ORDER BY c.name, t.name`,
   );
   res.json({ data: { cities: cities.rows, terminals: terminals.rows } });
@@ -314,7 +316,7 @@ router.get('/reports/terminals', validate({ query: terminalsSchema }), async (re
   const p = [date];
   const { rows: terminals } = await query(
     `SELECT t.id, t.name, c.name AS city FROM terminals t JOIN cities c ON c.id = t.city_id
-     WHERE t.is_active ORDER BY c.name, t.name`,
+     WHERE t.is_active AND NOT t.is_stop_only ORDER BY c.name, t.name`,
   );
   const byTerminal = async (sql) => new Map((await query(sql, p)).rows.map((r) => [r.terminalId, r]));
 
@@ -421,7 +423,7 @@ router.get('/reports/terminals', validate({ query: terminalsSchema }), async (re
            FROM tickets tk JOIN bookings b ON b.id = tk.booking_id
            JOIN route_stops bs ON bs.id = b.boarding_stop_id
            JOIN route_stops ds ON ds.id = b.dropping_stop_id JOIN terminals dt ON dt.id = ds.terminal_id JOIN cities dc ON dc.id = dt.city_id
-           WHERE tk.trip_id = ANY ($1::bigint[]) AND bs.terminal_id = $2 AND tk.status IN ('confirmed', 'boarded')
+           WHERE tk.trip_id = ANY ($1::bigint[]) AND bs.terminal_id = $2 AND tk.status IN ('confirmed', 'boarded', 'dropped_off')
            GROUP BY 1, 2`,
           [tripIds, terminalId],
         )

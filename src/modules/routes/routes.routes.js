@@ -87,6 +87,32 @@ const stopsArray = z
     }
   });
 
+/**
+ * Qasbas (stop-only towns) on a route: never the first or last stop (a route starts and ends at a terminal), and
+ * passengers only get off there (no counter, so no tickets sold from it; the conductor adds road passengers).
+ * Sets those stops to Boards = no, Drops = yes in place. Throws when a qasba is first or last.
+ */
+export async function applyQasbaRules(client, stops) {
+  const { rows } = await query(
+    `SELECT t.id, c.name AS city FROM terminals t JOIN cities c ON c.id = t.city_id WHERE t.id = ANY ($1::int[]) AND t.is_stop_only`,
+    [stops.map((s) => s.terminalId)],
+    client,
+  );
+  const qasba = new Map(rows.map((r) => [r.id, r.city]));
+  for (const end of [stops[0], stops[stops.length - 1]]) {
+    if (qasba.has(end.terminalId)) {
+      const msg = `${qasba.get(end.terminalId)} is a stop-only town (qasba): a route starts and ends at a terminal.`;
+      throw AppError.badRequest(msg, [{ field: 'stops', message: msg }]);
+    }
+  }
+  for (const s of stops) {
+    if (qasba.has(s.terminalId)) {
+      s.isBoardingPoint = false;
+      s.isDroppingPoint = true;
+    }
+  }
+}
+
 async function replaceStops(client, routeId, stops) {
   await client.query(`DELETE FROM route_stops WHERE route_id = $1`, [routeId]);
   for (const [i, s] of stops.entries()) {
@@ -140,6 +166,7 @@ router.post('/', ...admin, validate({ body: routeSchema }), async (req, res) => 
   const b = req.valid.body;
   const { route, schedules, returnRoute } = await withTransaction(async (client) => {
     const insertRoute = async (x) => {
+      await applyQasbaRules(client, x.stops);
       const taken = await one(`SELECT id FROM routes WHERE code = $1`, [x.code], client);
       if (taken) throw AppError.conflict(`Route code ${x.code} is already used. Choose another code.`);
       const end = x.stops[x.stops.length - 1];
@@ -383,6 +410,7 @@ router.put(
     const route = await withTransaction(async (client) => {
       const exists = await one(`SELECT id FROM routes WHERE id = $1 FOR UPDATE`, [id], client);
       if (!exists) throw AppError.notFound('Route not found');
+      await applyQasbaRules(client, stops);
       const { rows: old } = await query(
         `SELECT id, terminal_id, minutes_from_origin, stay_minutes, km_from_origin, is_boarding_point, is_dropping_point
          FROM route_stops WHERE route_id = $1 ORDER BY stop_order FOR UPDATE`,

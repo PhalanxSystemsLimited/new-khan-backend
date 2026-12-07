@@ -132,7 +132,7 @@ async function figuresFor(client, tv) {
     `SELECT count(*) FILTER (WHERE tk.status <> 'no_show')::int AS pax,
             COALESCE(sum(CASE WHEN tk.is_free THEN 0 ELSE tk.fare_amount END), 0)::int AS income
      FROM tickets tk JOIN bookings bk ON bk.id = tk.booking_id
-     WHERE tk.trip_id = $1 AND bk.channel = 'on_road' AND bk.boarding_stop_id = $2 AND tk.status IN ('confirmed', 'boarded', 'no_show')`,
+     WHERE tk.trip_id = $1 AND bk.channel = 'on_road' AND bk.boarding_stop_id = $2 AND tk.status IN ('confirmed', 'boarded', 'no_show', 'dropped_off')`,
     [tv.tripId, tv.boardingStopId],
     client,
   );

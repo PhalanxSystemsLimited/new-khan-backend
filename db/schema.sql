@@ -28,7 +28,7 @@ CREATE TYPE bus_class        AS ENUM ('economy', 'executive', 'business', 'sleep
 CREATE TYPE seat_kind        AS ENUM ('standard', 'window', 'aisle', 'sleeper', 'driver', 'blocked');
 CREATE TYPE trip_status      AS ENUM ('scheduled', 'boarding', 'departed', 'arrived', 'cancelled', 'delayed');
 CREATE TYPE booking_status   AS ENUM ('pending', 'confirmed', 'cancelled', 'completed', 'expired', 'refunded');
-CREATE TYPE ticket_status    AS ENUM ('held', 'reserved', 'confirmed', 'boarded', 'cancelled', 'no_show');
+CREATE TYPE ticket_status    AS ENUM ('held', 'reserved', 'confirmed', 'boarded', 'cancelled', 'no_show', 'dropped_off');  -- dropped_off: got off at a qasba
 CREATE TYPE payment_status   AS ENUM ('initiated', 'pending', 'succeeded', 'failed', 'refunded', 'partially_refunded');
 CREATE TYPE payment_method   AS ENUM ('cash', 'card', 'jazzcash', 'easypaisa', 'bank_transfer', 'wallet');
 CREATE TYPE refund_status    AS ENUM ('requested', 'approved', 'processed', 'rejected');
@@ -135,6 +135,7 @@ CREATE TABLE terminals (
     latitude        NUMERIC(9,6),
     longitude       NUMERIC(9,6),
     is_active       BOOLEAN NOT NULL DEFAULT TRUE,
+    is_stop_only    BOOLEAN NOT NULL DEFAULT FALSE,   -- a qasba's hidden stop point: no counter, no voucher
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -376,6 +377,8 @@ CREATE TABLE tickets (
     fare_amount         NUMERIC(10,2) NOT NULL CHECK (fare_amount >= 0),
     status              ticket_status NOT NULL DEFAULT 'held',
     boarded_at          TIMESTAMPTZ,
+    dropped_at          TIMESTAMPTZ,                      -- got off at a qasba (status dropped_off)
+    dropped_stop_id     INT REFERENCES route_stops(id) ON DELETE SET NULL,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     CONSTRAINT tickets_gender_mf CHECK (passenger_gender IN ('male', 'female'))

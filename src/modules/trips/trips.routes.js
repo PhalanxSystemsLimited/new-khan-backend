@@ -632,7 +632,7 @@ router.get('/:id/manifest', ...staff, validate({ params: bigIdParam }), async (r
      JOIN layout_seats ls ON ls.id = tk.seat_id
      JOIN route_stops bs  ON bs.id = bk.boarding_stop_id JOIN terminals bt ON bt.id = bs.terminal_id
      JOIN route_stops ds  ON ds.id = bk.dropping_stop_id JOIN terminals dt ON dt.id = ds.terminal_id
-     WHERE tk.trip_id = $1 AND tk.status IN ('confirmed', 'boarded', 'no_show')
+     WHERE tk.trip_id = $1 AND tk.status IN ('confirmed', 'boarded', 'no_show', 'dropped_off')
      ORDER BY ${seatOrder('ls')}`,
     [req.valid.params.id],
   );

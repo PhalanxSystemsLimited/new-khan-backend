@@ -40,7 +40,8 @@ export async function cargoSettings(client) {
 /** Both terminals (with their city), checked: they exist, are in use and are in different cities. */
 async function terminalPair(client, fromTerminalId, toTerminalId) {
   const { rows } = await query(
-    `SELECT t.id, t.name, t.is_active, t.city_id, c.name AS city_name FROM terminals t JOIN cities c ON c.id = t.city_id
+    `SELECT t.id, t.name, t.is_active AND NOT t.is_stop_only AS is_active, t.city_id, c.name AS city_name
+     FROM terminals t JOIN cities c ON c.id = t.city_id
      WHERE t.id = ANY($1::int[])`,
     [[fromTerminalId, toTerminalId]],
     client,

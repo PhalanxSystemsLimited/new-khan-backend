@@ -5,6 +5,9 @@
  *   POST /conductor/tickets/:ticketId/no-show passenger did not travel, with a note: the seat is free for the
  *                                             terminals ahead (only once the bus has left the passenger's terminal)
  *   POST /conductor/tickets/:ticketId/travelled  undo that: the passenger is on the bus (while the seat is unsold)
+ *   POST /conductor/tickets/:ticketId/got-off  passenger got off at a qasba (stop-only town), at their destination or
+ *                                             earlier (their choice, no refund): the seat is free for the stops ahead
+ *   POST /conductor/tickets/:ticketId/back-on  undo that (while the seat is unsold)
  *   POST /conductor/tickets/:ticketId/load-slips  extra load paid on the bus by a road passenger (an LD slip on the booking)
  * Who may use it: the trip's conductor (their login is linked on the Conductors page), the trip's stand-in staff
  * member, and managers and admins for any trip.
@@ -56,10 +59,10 @@ async function tripView(tripId, user) {
     query(`SELECT id, seat_number, row_no, col_no, deck, kind, is_bookable FROM layout_seats WHERE layout_id = $1 ORDER BY deck, row_no, col_no`, [trip.layoutId]),
     query(
       `SELECT tk.id, tk.seat_id, tk.passenger_name, tk.passenger_gender, tk.passenger_phone, tk.fare_amount, tk.status,
-              tk.is_free, tk.no_show_note, bk.boarding_stop_id, bk.dropping_stop_id, bk.channel::text AS channel, bk.pnr,
-              bk.id AS booking_id, bk.status::text AS booking_status
+              tk.is_free, tk.no_show_note, tk.dropped_stop_id, tk.updated_at, bk.boarding_stop_id, bk.dropping_stop_id,
+              bk.channel::text AS channel, bk.pnr, bk.id AS booking_id, bk.status::text AS booking_status
        FROM tickets tk JOIN bookings bk ON bk.id = tk.booking_id
-       WHERE tk.trip_id = $1 AND tk.status IN ('held', 'reserved', 'confirmed', 'boarded', 'no_show')
+       WHERE tk.trip_id = $1 AND tk.status IN ('held', 'reserved', 'confirmed', 'boarded', 'no_show', 'dropped_off')
        ORDER BY tk.created_at`,
       [tripId],
     ),
@@ -71,6 +74,11 @@ async function tripView(tripId, user) {
   const left = new Set(vouchers.rows.map((v) => v.boardingStopId)); // terminals the bus has left
   const manager = MANAGER_ROLES.includes(user.role);
   const open = !['arrived', 'cancelled'].includes(trip.status) || manager; // who travelled can still be changed
+  const qasbasOnJourney = (t) => {
+    const from = stopById.get(t.boardingStopId)?.stopOrder ?? 999;
+    const to = stopById.get(t.droppingStopId)?.stopOrder ?? 0;
+    return stops.filter((s) => s.isStopOnly && s.stopOrder > from && s.stopOrder <= to).map((s) => ({ id: s.id, city: s.city }));
+  };
   const passengerOf = (t) => ({
     ticketId: t.id,
     name: t.passengerName,
@@ -82,12 +90,16 @@ async function tripView(tripId, user) {
     fare: Number(t.fareAmount) || 0,
     isFree: t.isFree,
     status: t.status,
-    paid: ['confirmed', 'boarded'].includes(t.status),
-    // Boarding check: green = boarded, red = did not travel, grey = boards at a terminal the bus has not left yet.
-    // Paid passengers are marked boarded when their terminal generates its voucher.
-    boarding: t.status === 'no_show' ? 'no_show' : t.status === 'boarded' ? 'boarded' : 'waiting',
+    paid: ['confirmed', 'boarded', 'dropped_off'].includes(t.status),
+    // Boarding check: green = boarded, red = did not travel, blue = got off at a qasba, grey = boards at a terminal
+    // the bus has not left yet. Paid passengers are marked boarded when their terminal generates its voucher.
+    boarding: ['no_show', 'dropped_off', 'boarded'].includes(t.status) ? t.status : 'waiting',
     boardsLater: !left.has(t.boardingStopId),
     canMarkNoShow: open && ['confirmed', 'boarded'].includes(t.status) && (left.has(t.boardingStopId) || manager),
+    // "Got off" is only at a qasba on their journey: after where they boarded, up to their destination.
+    getOffStops: open && t.status === 'boarded' ? qasbasOnJourney(t) : [],
+    droppedAt: t.droppedStopId ? stopById.get(t.droppedStopId)?.city ?? '?' : null,
+    freedAt: t.updatedAt,
     onRoad: t.channel === 'on_road',
     noShowNote: t.noShowNote,
     pnr: t.pnr,
@@ -108,20 +120,24 @@ async function tripView(tripId, user) {
       driverName: trip.driverName,
       conductorName: trip.conductorName ?? trip.standInConductorName,
     },
-    stops: stops.map((s) => ({ id: s.id, city: s.city, stopOrder: s.stopOrder, time: s.time, voucherGenerated: vouchers.rows.some((v) => v.boardingStopId === s.id) })),
+    stops: stops.map((s) => ({ id: s.id, city: s.city, stopOrder: s.stopOrder, time: s.time, isStopOnly: s.isStopOnly, voucherGenerated: vouchers.rows.some((v) => v.boardingStopId === s.id) })),
     vouchers: vouchers.rows,
     // Road passengers board after the last terminal with a voucher and may go to any later stop.
     roadBooking: from
       ? { fromStopId: from.id, fromCity: from.city, destinations: stops.filter((s) => s.stopOrder > from.stopOrder && s.isDroppingPoint).map((s) => ({ id: s.id, city: s.city })) }
       : null,
     seats: seats.rows.map((s) => {
-      const t = tickets.rows.find((x) => x.seatId === s.id && x.status !== 'no_show');
+      const t = tickets.rows.find((x) => x.seatId === s.id && !['no_show', 'dropped_off'].includes(x.status));
       const noShow = tickets.rows.findLast((x) => x.seatId === s.id && x.status === 'no_show');
+      const gotOff = tickets.rows.findLast((x) => x.seatId === s.id && x.status === 'dropped_off');
+      const undoable = (x) => open && !t && ['confirmed', 'completed'].includes(x.bookingStatus);
       return {
         seatId: s.id, seatNumber: s.seatNumber, rowNo: s.rowNo, colNo: s.colNo, deck: s.deck, kind: s.kind, bookable: s.isBookable && s.kind !== 'driver' && s.kind !== 'blocked',
         passenger: t ? passengerOf(t) : null,
         // Undo "did not travel" only while the seat has not been sold again.
-        noShow: noShow ? { ...passengerOf(noShow), canUndo: open && !t && ['confirmed', 'completed'].includes(noShow.bookingStatus) } : null,
+        noShow: noShow ? { ...passengerOf(noShow), canUndo: undoable(noShow) } : null,
+        // Got off at a qasba: undo the same way, while the seat has not been sold again.
+        gotOff: gotOff ? { ...passengerOf(gotOff), canUndo: undoable(gotOff) } : null,
       };
     }),
     passengers: tickets.rows.map(passengerOf).sort((a, b) => a.toStopOrder - b.toStopOrder),
@@ -281,6 +297,83 @@ router.post(
       }
       await client.query(`UPDATE tickets SET status = 'boarded', boarded_at = COALESCE(boarded_at, now()), no_show_note = NULL WHERE id = $1`, [t.id]);
       await audit({ req, client, action: 'conductor.travelled', entityType: 'trip', entityId: t.tripId, oldData: { ticketId: t.id, note: t.noShowNote }, newData: { ticketId: t.id, status: 'boarded' } });
+      return { ticketId: t.id };
+    });
+    res.json({ data: out });
+  },
+);
+
+/** Locks the trip (the same lock as sales), then the ticket; checks the conductor may change it. */
+async function lockTicket(client, ticketId, user) {
+  const found = await one(`SELECT trip_id FROM tickets WHERE id = $1`, [ticketId], client);
+  if (!found) throw AppError.notFound('Passenger not found');
+  const lock = await one(`SELECT id, status FROM trips WHERE id = $1 FOR UPDATE`, [found.tripId], client);
+  const t = await one(
+    `SELECT tk.id, tk.trip_id, tk.seat_id, tk.status::text AS status, tk.dropped_stop_id, bk.status::text AS booking_status,
+            bk.boarding_stop_id, bk.dropping_stop_id, ls.seat_number
+     FROM tickets tk JOIN bookings bk ON bk.id = tk.booking_id JOIN layout_seats ls ON ls.id = tk.seat_id
+     WHERE tk.id = $1 FOR UPDATE OF tk`,
+    [ticketId],
+    client,
+  );
+  const loaded = await loadTrip(t.tripId, client);
+  assertTripAccess(user, loaded.trip);
+  if (['arrived', 'cancelled'].includes(lock.status) && !MANAGER_ROLES.includes(user.role)) {
+    throw AppError.unprocessable(`This trip is ${lock.status}. A manager or admin can still correct who travelled.`);
+  }
+  return { t, stops: loaded.stops };
+}
+
+/** Who has the seat now (another passenger), with where they boarded; null when it is free. */
+async function seatTakenBy(client, tripId, seatId) {
+  return one(
+    `SELECT tk.passenger_name, s.name AS city
+     FROM tickets tk JOIN bookings bk ON bk.id = tk.booking_id
+     JOIN route_stops rs ON rs.id = bk.boarding_stop_id JOIN terminals tm ON tm.id = rs.terminal_id JOIN cities s ON s.id = tm.city_id
+     WHERE tk.trip_id = $1 AND tk.seat_id = $2 AND tk.status IN ${ACTIVE}`,
+    [tripId, seatId],
+    client,
+  );
+}
+
+/** Got off at a qasba: the seat is free for road passengers and the terminals ahead. The fare stays paid. */
+router.post(
+  '/tickets/:ticketId/got-off',
+  validate({ params: z.object({ ticketId: uuid }).strict(), body: z.object({ stopId: intId }).strict() }),
+  async (req, res) => {
+    const out = await withTransaction(async (client) => {
+      const { t, stops } = await lockTicket(client, req.valid.params.ticketId, req.user);
+      if (t.status !== 'boarded') throw AppError.unprocessable('Only a passenger on the bus can be marked as got off.');
+      const order = (id) => stops.find((s) => s.id === id)?.stopOrder;
+      const stop = stops.find((s) => s.id === req.valid.body.stopId);
+      if (!stop || !stop.isStopOnly) throw AppError.badRequest('Choose a qasba (stop-only town) on this route. At a terminal, passengers get off as usual.');
+      if (!(stop.stopOrder > order(t.boardingStopId) && stop.stopOrder <= order(t.droppingStopId))) {
+        throw AppError.badRequest(`${stop.city} is not on this passenger's journey.`);
+      }
+      await client.query(`UPDATE tickets SET status = 'dropped_off', dropped_at = now(), dropped_stop_id = $2 WHERE id = $1`, [t.id, stop.id]);
+      await audit({ req, client, action: 'conductor.got_off', entityType: 'trip', entityId: t.tripId, newData: { ticketId: t.id, seat: t.seatNumber, at: stop.city } });
+      return { ticketId: t.id, at: stop.city };
+    });
+    res.json({ data: out });
+  },
+);
+
+/** Undo "got off": the passenger is on the bus. Only while their seat has not been sold again. */
+router.post(
+  '/tickets/:ticketId/back-on',
+  validate({ params: z.object({ ticketId: uuid }).strict() }),
+  async (req, res) => {
+    const out = await withTransaction(async (client) => {
+      const { t, stops } = await lockTicket(client, req.valid.params.ticketId, req.user);
+      if (t.status !== 'dropped_off') throw AppError.unprocessable('This passenger is not marked as got off.');
+      if (!['confirmed', 'completed'].includes(t.bookingStatus)) throw AppError.unprocessable(`This booking is ${t.bookingStatus}.`);
+      const other = await seatTakenBy(client, t.tripId, t.seatId);
+      if (other) {
+        throw AppError.conflict(`Seat ${t.seatNumber} has been sold again at ${other.city} to ${other.passengerName}. Sort the seats out on the bus; this cannot be undone here.`);
+      }
+      await client.query(`UPDATE tickets SET status = 'boarded', dropped_at = NULL, dropped_stop_id = NULL WHERE id = $1`, [t.id]);
+      const at = stops.find((s) => s.id === t.droppedStopId)?.city ?? null;
+      await audit({ req, client, action: 'conductor.back_on', entityType: 'trip', entityId: t.tripId, oldData: { ticketId: t.id, at }, newData: { ticketId: t.id, status: 'boarded' } });
       return { ticketId: t.id };
     });
     res.json({ data: out });

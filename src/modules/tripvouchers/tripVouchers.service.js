@@ -20,7 +20,8 @@ import { confirmedSql, CONFIRM_FIRST } from '../trips/busConfirm.js';
 import { attachSlipsToVoucher, counterSlips, moveSlipsToVoucher } from '../loads/loads.service.js';
 
 /** Paid seats: a ticket is only confirmed once its booking is paid; boarded and no-show were paid too. */
-export const PAID = `('confirmed', 'boarded', 'no_show')`;
+// Paid tickets: waiting to board, on the bus, did not travel (no refund) and got off at a qasba (no refund).
+export const PAID = `('confirmed', 'boarded', 'no_show', 'dropped_off')`;
 
 export const voucherUrl = (tripId, voucherNo) =>
   `${(env.APP_URL ?? 'http://localhost:5173').replace(/\/$/, '')}/admin/trip-vouchers/${tripId}?voucher=${voucherNo}`;
@@ -55,7 +56,7 @@ export async function loadTrip(id, client) {
   );
   if (!trip) return null;
   const { rows: stops } = await query(
-    `SELECT rs.id, rs.stop_order, rs.terminal_id, rs.is_boarding_point, rs.is_dropping_point,
+    `SELECT rs.id, rs.stop_order, rs.terminal_id, rs.is_boarding_point, rs.is_dropping_point, tm.is_stop_only,
             c.name AS city, tm.name AS terminal,
             $2::timestamptz + make_interval(mins => rs.minutes_from_origin) AS time
      FROM route_stops rs JOIN terminals tm ON tm.id = rs.terminal_id JOIN cities c ON c.id = tm.city_id
@@ -71,7 +72,7 @@ export async function paidPassengers(tripId, client) {
   const { rows } = await query(
     `SELECT tk.id AS ticket_id, tk.ticket_no, ls.id AS seat_id, ls.seat_number, ls.row_no, ls.col_no,
             tk.passenger_name, tk.passenger_gender, tk.passenger_phone, tk.fare_amount, tk.status,
-            tk.is_free, tk.no_show_note,
+            tk.is_free, tk.no_show_note, tk.dropped_stop_id,
             bk.pnr, bk.channel::text AS channel, bk.boarding_stop_id, bk.dropping_stop_id,
             (SELECT p.method::text FROM payments p WHERE p.booking_id = bk.id AND p.status = 'succeeded'
              ORDER BY p.paid_at DESC NULLS LAST LIMIT 1) AS paid_by,
@@ -121,9 +122,10 @@ export function buildSnapshot({ stops, passengers, stop, deductions, loadAmount 
   }
   const sortedLines = [...lines.values()].sort((a, b) => order(a.destinationStopId) - order(b.destinationStopId));
 
-  // On the bus after this terminal: got on here or earlier, and gets off later.
+  // On the bus after this terminal: got on here or earlier, and gets off later. A passenger who got off at a qasba
+  // before their ticket's destination is off the bus from that qasba on.
   const onBoard = passengers.filter(
-    (p) => p.status !== 'no_show' && order(p.boardingStopId) <= stop.stopOrder && order(p.droppingStopId) > stop.stopOrder,
+    (p) => p.status !== 'no_show' && order(p.boardingStopId) <= stop.stopOrder && order(p.droppedStopId ?? p.droppingStopId) > stop.stopOrder,
   );
   const cash = paidHere.filter((p) => p.paidBy === 'cash').reduce((s, p) => s + fareOf(p), 0);
   const online = paidHere.filter((p) => p.paidBy && p.paidBy !== 'cash').reduce((s, p) => s + fareOf(p), 0);

@@ -53,7 +53,7 @@ export async function findOrCreateRoute(client, { terminalIds, legMinutes }) {
   await client.query(`SELECT pg_advisory_xact_lock(7313, 1)`);
 
   const { rows: terms } = await query(
-    `SELECT t.id, t.code, t.name, t.is_active, c.name AS city_name
+    `SELECT t.id, t.code, t.name, t.is_active, t.is_stop_only, c.name AS city_name
      FROM terminals t JOIN cities c ON c.id = t.city_id WHERE t.id = ANY ($1::int[])`,
     [terminalIds],
     client,
@@ -63,6 +63,10 @@ export async function findOrCreateRoute(client, { terminalIds, legMinutes }) {
     const t = byId.get(id);
     if (!t) throw fail('One of the chosen terminals no longer exists. Close this form and open it again.');
     if (!t.isActive) throw fail(`${t.cityName} · ${t.name} is switched off. Switch it on under Locations first, or choose another terminal.`);
+  }
+  // A qasba (stop-only town) is only ever a stop on the way: a route starts and ends at a terminal.
+  for (const id of [terminalIds[0], terminalIds[terminalIds.length - 1]]) {
+    if (byId.get(id).isStopOnly) throw fail(`${byId.get(id).cityName} is a stop-only town (qasba): a route starts and ends at a terminal.`);
   }
 
   // An identical route: the same terminals in the same order. An active one first.
@@ -118,10 +122,11 @@ export async function findOrCreateRoute(client, { terminalIds, legMinutes }) {
       minutes += legMinutes[i - 1];
       km += allKm ? legKm[i - 1] : 0;
     }
+    // A qasba: passengers only get off there.
     await client.query(
-      `INSERT INTO route_stops (route_id, terminal_id, stop_order, minutes_from_origin, km_from_origin)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [route.id, terminalId, i + 1, minutes, km],
+      `INSERT INTO route_stops (route_id, terminal_id, stop_order, minutes_from_origin, km_from_origin, is_boarding_point)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [route.id, terminalId, i + 1, minutes, km, !byId.get(terminalId).isStopOnly],
     );
   }
   return { id: route.id, code: route.code, name: route.name, created: true, hasFares: false };
