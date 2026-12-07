@@ -66,6 +66,11 @@ export function createApp() {
       hsts: env.isProd ? { maxAge: 63072000, includeSubDomains: true, preload: true } : false,
     }),
   );
+  // The API is data for the website, not pages: search engines never list its addresses.
+  app.use((_req, res, next) => {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    next();
+  });
 
   // ---- Safepay return: a browser navigation (form POST or GET) from Safepay's site, so it sits before CORS ----
   const safepayReturnPath = ['/api/v1/payments/safepay/return', '/api/v1/payments/safepay/return/:lang'];
