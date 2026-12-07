@@ -2012,6 +2012,19 @@ REVOKE ALL ON load_slip_counter FROM anon, authenticated;
 REVOKE ALL ON load_slips FROM anon, authenticated;
 REVOKE ALL ON FUNCTION next_load_slip_no() FROM anon, authenticated, public;
 
+-- ---------------------------------------------------------------------
+-- Speed indexes (migration 2026-12-07-speed-indexes.sql): lookups that would otherwise read a whole growing table.
+-- ---------------------------------------------------------------------
+CREATE INDEX IF NOT EXISTS tickets_trip_idx ON tickets (trip_id);
+CREATE INDEX IF NOT EXISTS trips_departure_idx ON trips (departure_at);
+CREATE INDEX IF NOT EXISTS bookings_agent_idx ON bookings (booked_by_agent_id, created_at DESC) WHERE booked_by_agent_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS payments_paid_idx ON payments (paid_at);
+CREATE INDEX IF NOT EXISTS bookings_cancelled_idx ON bookings (cancelled_at) WHERE cancelled_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS load_slips_created_idx ON load_slips (created_at);
+CREATE INDEX IF NOT EXISTS parcels_paid_idx ON parcels (paid_at) WHERE paid_terminal_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS parcels_arrived_idx ON parcels (arrived_at) WHERE arrived_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS trip_vouchers_replaces_idx ON trip_vouchers (replaces_id) WHERE replaces_id IS NOT NULL;
+
 COMMIT;
 
 -- =====================================================================
