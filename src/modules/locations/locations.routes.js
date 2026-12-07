@@ -34,8 +34,9 @@ const citySchema = z
   })
   .strict();
 
-/** The name of a qasba's hidden stop point (shown as "<town> · Stop (no terminal)" on the route form). */
-const STOP_NAME = 'Stop (no terminal)';
+/** The name of a qasba's hidden stop point: the town's own name, so fares, vouchers and trip stops (which show
+ *  terminal names) say "Kotla (qasba)". Kept in step when the town is renamed. */
+const stopName = (cityName) => `${cityName} (qasba)`;
 
 // stopOnly: a qasba. Only when the city is added (a city with terminals cannot become one, nor the other way).
 router.post('/cities', ...admin, validate({ body: citySchema.extend({ stopOnly: z.boolean().optional() }).strict() }), async (req, res) => {
@@ -51,7 +52,7 @@ router.post('/cities', ...admin, validate({ body: citySchema.extend({ stopOnly: 
       const code = await autoTerminalCode(c.id, client);
       await client.query(
         `INSERT INTO terminals (city_id, name, code, is_active, is_stop_only) VALUES ($1, $2, $3, $4, TRUE)`,
-        [c.id, STOP_NAME, code, c.isActive],
+        [c.id, stopName(c.name), code, c.isActive],
       );
       await audit({ req, client, action: 'city.create', entityType: 'city', entityId: c.id, newData: { ...c, stopOnly: true } });
     }
@@ -72,6 +73,10 @@ router.patch('/cities/:id', ...admin, validate({ params: idParam, body: citySche
     // A qasba's stop point is switched off and on with its town.
     if (req.valid.body.isActive !== undefined) {
       await client.query(`UPDATE terminals SET is_active = $2 WHERE city_id = $1 AND is_stop_only`, [c.id, c.isActive]);
+    }
+    // ...and renamed with it.
+    if (req.valid.body.name !== undefined) {
+      await client.query(`UPDATE terminals SET name = $2 WHERE city_id = $1 AND is_stop_only`, [c.id, stopName(c.name)]);
     }
     return c;
   });
