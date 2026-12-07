@@ -110,7 +110,9 @@ const amenity = z.enum(['ac', 'wifi', 'charging', 'snacks', 'lcd', 'washroom', '
 const busSchema = z
   .object({
     registrationNo: z.string().trim().toUpperCase().regex(/^[A-Z0-9 -]{3,20}$/),
-    fleetNo: z.string().trim().toUpperCase().regex(/^[A-Z0-9-]{1,20}$/).optional(),
+    // Fleet numbers are no longer used (2026-12-07): still accepted from an admin tab opened before the update, then ignored.
+    fleetNo: z.string().max(40).optional(),
+    ownership: z.enum(['owned', 'commissioned']).optional(),
     layoutId: intId,
     busClass,
     make: text(1, 60).optional(),
@@ -124,7 +126,7 @@ const busSchema = z
 
 const BUS_COLS = {
   registrationNo: 'registration_no',
-  fleetNo: 'fleet_no',
+  ownership: 'ownership',
   layoutId: 'layout_id',
   busClass: 'bus_class',
   make: 'make',
@@ -137,7 +139,7 @@ const BUS_COLS = {
 
 router.get('/buses', ...staff, async (_req, res) => {
   const { rows } = await query(
-    `SELECT b.*, l.name AS layout_name, l.total_seats FROM buses b JOIN seat_layouts l ON l.id = b.layout_id ORDER BY b.fleet_no NULLS LAST, b.id`,
+    `SELECT b.*, l.name AS layout_name, l.total_seats FROM buses b JOIN seat_layouts l ON l.id = b.layout_id ORDER BY b.id`,
   );
   res.json({ data: rows });
 });
@@ -145,9 +147,9 @@ router.get('/buses', ...staff, async (_req, res) => {
 router.post('/buses', ...admin, validate({ body: busSchema }), async (req, res) => {
   const b = req.valid.body;
   const bus = await one(
-    `INSERT INTO buses (registration_no, fleet_no, layout_id, bus_class, make, model, manufacture_year, amenities, is_active)
+    `INSERT INTO buses (registration_no, ownership, layout_id, bus_class, make, model, manufacture_year, amenities, is_active)
      VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, COALESCE($9, TRUE)) RETURNING *`,
-    [b.registrationNo, b.fleetNo ?? null, b.layoutId, b.busClass, b.make ?? null, b.model ?? null,
+    [b.registrationNo, b.ownership ?? 'owned', b.layoutId, b.busClass, b.make ?? null, b.model ?? null,
       b.manufactureYear ?? null, JSON.stringify([...new Set(b.amenities)]), b.isActive ?? null],
   );
   // Separate statement: has_hostess only exists after db/migrations/2026-11-07-round-trip-reports.sql.
@@ -158,7 +160,7 @@ router.post('/buses', ...admin, validate({ body: busSchema }), async (req, res) 
 });
 
 router.patch('/buses/:id', ...admin, validate({ params: idParam, body: busSchema.partial() }), async (req, res) => {
-  const body = { ...req.valid.body };
+  const body = { ...req.valid.body }; // fleetNo, if sent, is not in BUS_COLS: ignored
   if (body.amenities) body.amenities = JSON.stringify([...new Set(body.amenities)]);
   if (body.layoutId !== undefined) {
     const future = await one(

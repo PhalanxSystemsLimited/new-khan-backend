@@ -115,7 +115,7 @@ adminRoundTripsRouter.get(
     const q = req.valid.query;
     const where = `WHERE ($1::text IS NULL OR rt.status = $1) AND ($2::date IS NULL OR rt.report_date >= $2)
                      AND ($3::date IS NULL OR rt.report_date <= $3)
-                     AND ($4::text IS NULL OR rt.id::text = $4 OR b.fleet_no ILIKE '%' || $4 || '%'
+                     AND ($4::text IS NULL OR rt.id::text = $4 OR b.fleet_no ILIKE '%' || $4 || '%' OR b.registration_no ILIKE '%' || $4 || '%'
                           OR rt.route_label ILIKE '%' || $4 || '%'
                           OR EXISTS (SELECT 1 FROM terminal_vouchers v LEFT JOIN trip_vouchers tv ON tv.id = v.trip_voucher_id
                                      WHERE v.round_trip_id = rt.id AND COALESCE(v.voucher_no, tv.voucher_no) = $4))`;

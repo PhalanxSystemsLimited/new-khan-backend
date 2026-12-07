@@ -46,8 +46,8 @@ WHERE l.name = 'NK 2+2 AC 40-seater'
 ON CONFLICT (layout_id, seat_number) DO NOTHING;
 
 -- ---- Coaches ----
-INSERT INTO buses (registration_no, fleet_no, layout_id, bus_class, make, model, manufacture_year, amenities)
-SELECT 'DEV-' || lpad(n::text, 3, '0'), 'NK-' || lpad(n::text, 2, '0'), l.id, 'executive', 'Higer', 'KLQ6128', 2025,
+INSERT INTO buses (registration_no, layout_id, bus_class, make, model, manufacture_year, amenities)
+SELECT 'DEV-' || lpad(n::text, 3, '0'), l.id, 'executive', 'Higer', 'KLQ6128', 2025,
        '["ac", "charging", "reclining"]'::jsonb
 FROM seat_layouts l, generate_series(1, 16) n
 WHERE l.name = 'NK 2+2 AC 40-seater'

@@ -205,7 +205,9 @@ CREATE TABLE layout_seats (
 CREATE TABLE buses (
     id                  SERIAL PRIMARY KEY,
     registration_no     VARCHAR(20) NOT NULL UNIQUE,  -- number plate
-    fleet_no            VARCHAR(20) UNIQUE,
+    fleet_no            VARCHAR(20) UNIQUE,           -- no longer used (2026-12-07): ownership instead
+    ownership           VARCHAR(12) NOT NULL DEFAULT 'owned'
+                        CONSTRAINT buses_ownership_ck CHECK (ownership IN ('owned', 'commissioned')),
     layout_id           INT NOT NULL REFERENCES seat_layouts(id),
     bus_class           bus_class NOT NULL DEFAULT 'executive',
     make                VARCHAR(60),                  -- e.g. Yutong, Daewoo, Hino

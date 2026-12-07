@@ -48,7 +48,7 @@ async function loadTrips(from, to, client) {
     `SELECT t.id, t.departure_at, t.delay_minutes, t.status::text AS status, t.hostess_name, t.route_id, ${confirmed} AS bus_confirmed,
             r.name AS route_name, r.code AS route_code,
             ot.id AS terminal_id, oc.name AS terminal_city, ot.name AS terminal_name,
-            b.registration_no AS bus_no, b.fleet_no, b.has_hostess, l.total_seats,
+            b.registration_no AS bus_no, b.fleet_no, b.ownership, b.has_hostess, l.total_seats,
             d.full_name AS driver_name, d.phone AS driver_phone,
             cn.full_name AS conductor_name, cn.phone AS conductor_phone, si.full_name AS stand_in_name,
             (SELECT count(*) FROM tickets tk WHERE tk.trip_id = t.id AND tk.status IN ('held','reserved','confirmed','boarded'))::int AS seats_sold
@@ -90,6 +90,7 @@ async function loadTrips(from, to, client) {
       busNo: t.busConfirmed ? t.busNo : `${t.busNo} (to confirm)`,
       busConfirmed: t.busConfirmed,
       fleetNo: t.fleetNo,
+      ownership: t.ownership, // owned or commissioned (Fleet & people > Buses)
       totalSeats: t.totalSeats,
       seatsSold: t.seatsSold,
       driverName: t.driverName,
