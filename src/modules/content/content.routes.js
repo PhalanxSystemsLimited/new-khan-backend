@@ -6,6 +6,7 @@ import { requireAuth, requireRole, ADMIN_ROLES } from '../../middleware/auth.js'
 import { AppError } from '../../utils/AppError.js';
 import { audit } from '../../utils/audit.js';
 import { rebuildWebsite } from '../../utils/deployHook.js';
+import { publicCache } from '../../utils/publicCache.js';
 
 /*
  * Website content edited from the admin panel. Each section replaces the matching block of text built into the
@@ -63,10 +64,10 @@ function checkValue(v, depth = 0) {
 // ---------------- Public ----------------
 export const publicContentRouter = Router();
 
-/** Every edited section, as { key: value }. Cached briefly by browsers and proxies. */
+/** Every edited section, as { key: value }. Cached briefly by browsers and Vercel's CDN (publicCache). */
 publicContentRouter.get('/', async (_req, res) => {
   const { rows } = await query(`SELECT key, value FROM site_content`);
-  res.set('Cache-Control', 'public, max-age=60');
+  publicCache(res);
   res.json({ data: Object.fromEntries(rows.map((r) => [r.key, r.value])) });
 });
 

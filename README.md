@@ -190,10 +190,11 @@ replaced by a scheduled call. Two Vercel projects from the same repository:
 | Website + admin panel | `frontend` | `frontend/vercel.json` (all pages open the app) |
 | API | `backend` | `backend/vercel.json`, `backend/api/index.js` |
 
-**Region:** `vercel.json` runs the API in Singapore (`"regions": ["sin1"]`), next to the Supabase database
-(ap-southeast-1). Every request makes several database queries, so the API must sit near the database: from the
-default US region each query crossed the Pacific (about 0.2 s each). If the database ever moves, change `regions` to
-the Vercel region nearest to it.
+**Region:** `vercel.json` runs the API in Mumbai (`"regions": ["bom1"]`), next to the live Supabase database
+(ap-south-1). Every request makes several database queries, so the API must sit near the database: from the
+default US region each query crossed the Pacific (about 0.2 s each), and from Singapore each crossed to Mumbai. The
+file setting wins over the Vercel dashboard. If the database ever moves, change `regions` to the Vercel region
+nearest to it.
 
 **Sign-in check:** each request's token is checked with Supabase Auth once, then remembered for up to a minute in that
 server's memory (`src/middleware/auth.js`), so clicks do not each wait for Supabase. The role and "account active"

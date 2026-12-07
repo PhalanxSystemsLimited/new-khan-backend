@@ -7,6 +7,7 @@ import { AppError } from '../../utils/AppError.js';
 import { buildUpdate } from '../../utils/sql.js';
 import { audit } from '../../utils/audit.js';
 import { assertUnused } from '../../utils/safeDelete.js';
+import { publicCache } from '../../utils/publicCache.js';
 import { idParam, intId, phone, text, longText } from '../../utils/schemas.js';
 
 const router = Router();
@@ -22,6 +23,7 @@ router.get('/cities', async (_req, res) => {
             EXISTS (SELECT 1 FROM terminals t WHERE t.city_id = c.id AND t.is_stop_only) AS stop_only
      FROM cities c WHERE c.is_active ORDER BY c.name`,
   );
+  publicCache(res); // the booking search's city list: the same for everyone
   res.json({ data: rows });
 });
 
