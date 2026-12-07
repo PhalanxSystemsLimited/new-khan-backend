@@ -6,7 +6,9 @@ import { requireAuth, requireRole, ADMIN_ROLES, STAFF_ROLES } from '../../middle
 import { AppError } from '../../utils/AppError.js';
 import { audit } from '../../utils/audit.js';
 import { buildUpdate } from '../../utils/sql.js';
-import { assertUnused } from '../../utils/safeDelete.js';
+import { assertUnused, describeUsage, usageOf } from '../../utils/safeDelete.js';
+import { confirmedSql } from '../trips/busConfirm.js';
+import { cargoListsReady } from '../cargo/cargo.lists.js';
 import { busClass, cnic, idParam, intId, isoDate, personName, phone, text } from '../../utils/schemas.js';
 
 const router = Router();
@@ -176,6 +178,138 @@ router.patch('/buses/:id', ...admin, validate({ params: idParam, body: busSchema
   if (!bus) throw AppError.notFound('Bus not found');
   res.json({ data: bus });
 });
+
+/**
+ * Where a bus is used, for the Buses page when Delete is refused. Read only.
+ * Schedules and upcoming trips can be moved to another bus (then Delete works); anything else is history
+ * (past or cancelled trips, reports, vouchers), which keeps the bus: it is taken out of service instead.
+ */
+router.get('/buses/:id/usage', ...admin, validate({ params: idParam }), async (req, res) => {
+  const id = req.valid.params.id;
+  const bus = await one(`SELECT id FROM buses WHERE id = $1`, [id]);
+  if (!bus) throw AppError.notFound('Bus not found');
+  const UPCOMING = `t.bus_id = $1 AND t.departure_at > now() AND t.status NOT IN ('cancelled', 'departed', 'arrived')`;
+  const [usage, schedules, upcoming, upcomingTotal] = await Promise.all([
+    usageOf(undefined, 'buses', id),
+    query(
+      `SELECT s.id, r.name AS route_name, to_char(s.departure_time, 'HH24:MI') AS departure_time, s.days_of_week, s.is_active
+       FROM schedules s JOIN routes r ON r.id = s.route_id WHERE s.default_bus_id = $1 ORDER BY r.name, s.departure_time`,
+      [id],
+    ),
+    query(
+      `SELECT t.id, r.name AS route_name, t.departure_at, t.status::text AS status,
+              (t.departure_at AT TIME ZONE 'Asia/Karachi')::date::text AS day,
+              (SELECT count(*) FROM tickets tk WHERE tk.trip_id = t.id AND tk.status IN ('held', 'reserved', 'confirmed', 'boarded'))::int AS seats_sold
+       FROM trips t JOIN routes r ON r.id = t.route_id WHERE ${UPCOMING} ORDER BY t.departure_at LIMIT 50`,
+      [id],
+    ),
+    one(`SELECT count(*)::int AS n FROM trips t WHERE ${UPCOMING}`, [id]),
+  ]);
+  // History: everything Delete counts, less the schedules and upcoming trips listed above.
+  const history = usage
+    .filter((u) => u.table !== 'schedules')
+    .map((u) => (u.table === 'trips' ? { ...u, label: 'past or cancelled trips', count: u.count - upcomingTotal.n } : u))
+    .filter((u) => u.count > 0);
+  res.json({
+    data: {
+      canDelete: usage.length === 0,
+      schedules: schedules.rows,
+      upcomingTrips: upcoming.rows,
+      upcomingTotal: upcomingTotal.n,
+      history: history.length ? describeUsage(history) : '',
+    },
+  });
+});
+
+/**
+ * Replace a bus on its upcoming trips (and, by default, its schedules) in one go, so it can be deleted or taken out
+ * of service. The same rules as changing one trip's bus (Trips & boarding -> Bus & crew):
+ *  - the new bus is active and has the same seat layout and class (passengers keep their seats, fares stay right);
+ *  - a trip keeps its planned / confirmed state; a confirmed trip is skipped if the new bus is on another confirmed
+ *    trip at that time;
+ *  - a trip with a terminal voucher is skipped: the voucher carries the bus (Vouchers -> Replace (bus swap)).
+ * Past, departed and cancelled trips keep the old bus (history). All or nothing.
+ */
+router.post(
+  '/buses/:id/replace',
+  ...admin,
+  validate({ params: idParam, body: z.object({ newBusId: intId, schedules: z.boolean().default(true) }).strict() }),
+  async (req, res) => {
+    const oldId = req.valid.params.id;
+    const { newBusId, schedules } = req.valid.body;
+    if (newBusId === oldId) throw AppError.badRequest('Choose a different bus');
+    const result = await withTransaction(async (client) => {
+      // Both buses locked (lower id first), so two replaces or a trip's Bus & crew can't cross this one.
+      const { rows: locked } = await query(
+        `SELECT id, registration_no, layout_id, bus_class, is_active FROM buses WHERE id = ANY($1::int[]) ORDER BY id FOR UPDATE`,
+        [[oldId, newBusId]],
+        client,
+      );
+      const oldBus = locked.find((b) => b.id === oldId);
+      const newBus = locked.find((b) => b.id === newBusId);
+      if (!oldBus) throw AppError.notFound('Bus not found');
+      if (!newBus || !newBus.isActive) throw AppError.badRequest('The replacement bus was not found or is not active');
+      if (newBus.layoutId !== oldBus.layoutId || newBus.busClass !== oldBus.busClass) {
+        throw AppError.conflict('The replacement bus must have the same seat layout and class');
+      }
+      const confirmed = await confirmedSql('t', client);
+      const { rows: trips } = await query(
+        `SELECT t.id, t.departure_at, t.arrival_at, r.name AS route_name, ${confirmed} AS confirmed,
+                EXISTS (SELECT 1 FROM trip_vouchers v WHERE v.trip_id = t.id AND v.status = 'generated') AS has_voucher
+         FROM trips t JOIN routes r ON r.id = t.route_id
+         WHERE t.bus_id = $1 AND t.departure_at > now() AND t.status NOT IN ('cancelled', 'departed', 'arrived')
+         ORDER BY t.departure_at
+         FOR UPDATE OF t`,
+        [oldId],
+        client,
+      );
+      const moved = [];
+      const skipped = [];
+      for (const t of trips) {
+        const info = { id: t.id, departureAt: t.departureAt, routeName: t.routeName };
+        if (t.hasVoucher) {
+          skipped.push({ ...info, reason: 'It has a terminal voucher: change its bus with Bus & crew, then Replace (bus swap) in Vouchers.' });
+          continue;
+        }
+        if (t.confirmed) {
+          const clash = await one(
+            `SELECT t.id FROM trips t
+             WHERE t.bus_id = $1 AND t.status NOT IN ('cancelled', 'arrived') AND ${confirmed}
+               AND tstzrange(t.departure_at, t.arrival_at) && tstzrange($2::timestamptz, $3::timestamptz)
+             LIMIT 1`,
+            [newBusId, t.departureAt, t.arrivalAt],
+            client,
+          );
+          if (clash) {
+            skipped.push({ ...info, reason: `Bus ${newBus.registrationNo} is already confirmed on trip ${clash.id} at that time.` });
+            continue;
+          }
+        }
+        moved.push(t.id);
+      }
+      if (moved.length) {
+        await client.query(`UPDATE trips SET bus_id = $2 WHERE id = ANY($1::bigint[])`, [moved, newBusId]);
+        // An open cargo list shows the bus it was started on: it follows the trip to the new bus.
+        if (await cargoListsReady(client)) {
+          await client.query(`UPDATE cargo_lists SET bus_no = $2 WHERE trip_id = ANY($1::bigint[]) AND status = 'open'`, [moved, newBus.registrationNo]);
+        }
+        for (const id of moved) {
+          await audit({ req, client, action: 'trip.assignment', entityType: 'trip', entityId: id, oldData: { busId: oldId }, newData: { busId: newBusId, via: 'bus replace' } });
+        }
+      }
+      let schedulesChanged = 0;
+      if (schedules) {
+        schedulesChanged = (await client.query(`UPDATE schedules SET default_bus_id = $2 WHERE default_bus_id = $1`, [oldId, newBusId])).rowCount;
+      }
+      await audit({
+        req, client, action: 'bus.replace', entityType: 'bus', entityId: oldId,
+        newData: { from: oldBus.registrationNo, to: newBus.registrationNo, trips: moved.length, skipped: skipped.length, schedules: schedulesChanged },
+      });
+      return { moved: moved.length, skipped, schedulesChanged, newBusNo: newBus.registrationNo };
+    });
+    res.json({ data: result });
+  },
+);
 
 /** Only a bus that never ran a trip or sat on a schedule (one added by mistake). Otherwise: untick Active. */
 router.delete('/buses/:id', ...admin, validate({ params: idParam }), async (req, res) => {
