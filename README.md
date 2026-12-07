@@ -232,6 +232,10 @@ Supabase → Authentication → URL Configuration: add the website address (site
    Extensions) and run once
    `select cron.schedule('expire-bookings', '* * * * *', 'select public.expire_stale_bookings()');`
 
+**Keeping the Supabase database awake.** A free Supabase project is paused after about 7 days without activity.
+Both Vercel crons query the database every day, so it never gets there: the expiry job above (03:00 UTC, needs
+`CRON_SECRET`) and `GET /health` (15:00 UTC, runs `SELECT 1`, needs no secret). Check Vercel → Logs for status 200.
+
 **Moving to Hostinger later:** delete the two Vercel projects; deploy `backend` as above (PM2, entry
 `src/server.js`) with your normal `.env` (`DB_SSL_CA_PATH`, session pooler, `DB_POOL_MAX=10`, no `CRON_SECRET`);
 build `frontend` with `npm run build` and serve `frontend/dist` with every page falling back to `index.html`

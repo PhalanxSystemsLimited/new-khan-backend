@@ -9,5 +9,8 @@
     }
   },
   "rewrites": [{ "source": "/(.*)", "destination": "/api" }],
-  "crons": [{ "path": "/api/v1/internal/expire-bookings", "schedule": "0 3 * * *" }]
+  "crons": [
+    { "path": "/api/v1/internal/expire-bookings", "schedule": "0 3 * * *" },
+    { "path": "/health", "schedule": "0 15 * * *" }
+  ]
 }
