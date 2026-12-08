@@ -136,6 +136,23 @@ const routeSchedulesSchema = z
   })
   .strict();
 
+/** Inserts one schedule per departure time on route `routeId` (New route, and Add schedules on a saved route). */
+async function insertSchedules(client, routeId, s) {
+  const made = [];
+  for (const t of s.times) {
+    made.push(
+      await one(
+        `INSERT INTO schedules (route_id, departure_time, bus_class, default_bus_id, days_of_week, effective_from)
+         VALUES ($1, $2, $3, $4, COALESCE($5::smallint[], '{1,2,3,4,5,6,7}'), COALESCE($6::date, CURRENT_DATE))
+         RETURNING *`,
+        [routeId, t, s.busClass, s.defaultBusId ?? null, s.daysOfWeek ?? null, s.effectiveFrom ?? null],
+        client,
+      ),
+    );
+  }
+  return made;
+}
+
 const routeSchema = z
   .object({
     code: z.string().trim().toUpperCase().regex(/^[A-Z0-9-]{2,20}$/),
@@ -182,19 +199,7 @@ router.post('/', ...admin, validate({ body: routeSchema }), async (req, res) => 
     const r = await insertRoute(b);
     const back = b.returnRoute ? await insertRoute(b.returnRoute) : null;
     // The route and its schedules are made together: both or neither.
-    const made = [];
-    for (const t of b.schedules?.times ?? []) {
-      const s = b.schedules;
-      made.push(
-        await one(
-          `INSERT INTO schedules (route_id, departure_time, bus_class, default_bus_id, days_of_week, effective_from)
-           VALUES ($1, $2, $3, $4, COALESCE($5::smallint[], '{1,2,3,4,5,6,7}'), COALESCE($6::date, CURRENT_DATE))
-           RETURNING *`,
-          [r.id, t, s.busClass, s.defaultBusId ?? null, s.daysOfWeek ?? null, s.effectiveFrom ?? null],
-          client,
-        ),
-      );
-    }
+    const made = b.schedules ? await insertSchedules(client, r.id, b.schedules) : [];
     return {
       route: await getRouteWithStops(r.id, client),
       schedules: made,
@@ -210,6 +215,24 @@ router.post('/', ...admin, validate({ body: routeSchema }), async (req, res) => 
     await audit({ req, action: 'schedule.create', entityType: 'schedule', entityId: s.id, newData: { ...s, madeWithRoute: route.code } });
   }
   res.status(201).json({ data: route, schedules, returnRoute });
+});
+
+/**
+ * Add schedules on a saved route: the same form and rules as "Also create schedules" on New route. All the times
+ * are saved together (all or none). Trips are then made on Schedules & trips (Create trips), as for a new route.
+ */
+router.post('/:id/schedules', ...admin, validate({ params: idParam, body: routeSchedulesSchema }), async (req, res) => {
+  const b = req.valid.body;
+  const { route, made } = await withTransaction(async (client) => {
+    const r = await one(`SELECT id, code, is_active FROM routes WHERE id = $1 FOR UPDATE`, [req.valid.params.id], client);
+    if (!r) throw AppError.notFound('Route not found');
+    if (!r.isActive) throw AppError.conflict('This route is not active. Tick Active on the route first.');
+    return { route: r, made: await insertSchedules(client, r.id, b) };
+  });
+  for (const s of made) {
+    await audit({ req, action: 'schedule.create', entityType: 'schedule', entityId: s.id, newData: { ...s, addedToRoute: route.code } });
+  }
+  res.status(201).json({ data: made });
 });
 
 router.patch(
