@@ -114,7 +114,7 @@ const authAddressLimiter = rateLimit({
 export const authLimiter = [authAddressLimiter, authAccountLimiter];
 
 /** OTP / password-reset senders cost money (SMS) and can be abused for spam. */
-export const otpLimiter = rateLimit({
+const otpTargetLimiter = rateLimit({
   ...base,
   windowMs: 60 * 60 * 1000,
   limit: 5,
@@ -124,6 +124,19 @@ export const otpLimiter = rateLimit({
   },
   message: message('Too many codes requested. Please wait before trying again.'),
 });
+/**
+ * Across all emails from one internet address: Verify now and Forgot password say when an email has no
+ * account, so one address cannot test a long list of emails (30 an hour is plenty for a busy counter office).
+ */
+const otpAddressLimiter = rateLimit({
+  ...base,
+  windowMs: 60 * 60 * 1000,
+  limit: 30,
+  message: message('Too many requests from this connection. Please wait an hour and try again.'),
+});
+export const otpLimiter = otpTargetLimiter;
+/** Verify now and Forgot password (they say when an email has no account): both limits. Not counter refund codes. */
+export const accountEmailLimiter = [otpAddressLimiter, otpTargetLimiter];
 
 /**
  * Creating bookings, per signed-in person. Customers: 20 an hour (and at most 3 unpaid at once, checked in the

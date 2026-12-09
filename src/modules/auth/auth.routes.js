@@ -5,7 +5,7 @@ import { env } from '../../config/env.js';
 import { one } from '../../config/db.js';
 import { validate } from '../../middleware/validate.js';
 import { forgetUserTokens, requireAuth } from '../../middleware/auth.js';
-import { authLimiter, otpLimiter } from '../../middleware/rateLimit.js';
+import { accountEmailLimiter, authLimiter, otpLimiter } from '../../middleware/rateLimit.js';
 import { AppError } from '../../utils/AppError.js';
 import { cnic, email, password, personName, phone } from '../../utils/schemas.js';
 import { cnicDisplay } from '../../utils/cnic.js';
@@ -20,8 +20,26 @@ const sessionPayload = (session, user) => ({
   user: user ? { id: user.id, email: user.email, phone: user.phone } : undefined,
 });
 
-// Generic messages: never reveal whether an account exists.
 const INVALID_LOGIN = 'Invalid email or password';
+
+/**
+ * Sign in, Verify now and Forgot password say plainly when an email has no account (Create account already says
+ * when one exists, so hiding it here only confused customers). All three stay rate-limited.
+ */
+const noAccount = (lead) => new AppError(404, `${lead}there's no account with this email. Create an account first.`, 'NO_ACCOUNT');
+
+/** The Supabase account for an email (any capitals): { id, confirmed } or null. Read-only. */
+const accountByEmail = (mail) =>
+  one(
+    `SELECT id, email_confirmed_at IS NOT NULL AS confirmed FROM auth.users
+     WHERE lower(email) = lower($1) AND deleted_at IS NULL AND NOT COALESCE(is_anonymous, FALSE)
+     ORDER BY created_at LIMIT 1`,
+    [mail],
+  );
+
+/** Supabase's own email limit (per hour), said plainly. */
+const tooManyEmails = () =>
+  new AppError(429, 'Too many emails were sent in a short time. Please wait a few minutes and try again.', 'TOO_MANY_EMAILS');
 
 const accountExists = () =>
   new AppError(
@@ -87,10 +105,14 @@ router.post(
   authLimiter,
   validate({ body: z.object({ email, password: z.string().min(1).max(72) }).strict() }),
   async (req, res) => {
+    if (!(await accountByEmail(req.valid.body.email))) throw noAccount('Sign-in failed: ');
     const { data, error } = await supabasePublic().auth.signInWithPassword(req.valid.body);
-    // Supabase only says "not confirmed" once the password is right, so this reveals nothing to a stranger.
+    // Supabase only says "not confirmed" once the password is right.
     if (error?.code === 'email_not_confirmed') {
       throw new AppError(403, 'Your email is not verified yet. Press "Verify now" to get a new verification link.', 'EMAIL_NOT_CONFIRMED');
+    }
+    if (error?.code === 'invalid_credentials') {
+      throw new AppError(401, 'The password is wrong. Try again, or use "Forgot password?".', 'WRONG_PASSWORD');
     }
     if (error || !data.session) throw AppError.unauthorized(INVALID_LOGIN);
     res.json(sessionPayload(data.session, data.user));
@@ -149,9 +171,12 @@ router.post('/logout', requireAuth, async (req, res) => {
 /** Send the account-confirmation email again (the first one was lost, expired, or never opened). */
 router.post(
   '/resend-confirmation',
-  otpLimiter,
+  accountEmailLimiter,
   validate({ body: z.object({ email }).strict() }),
   async (req, res) => {
+    const account = await accountByEmail(req.valid.body.email);
+    if (!account) throw noAccount("The verification email can't be sent: ");
+    if (account.confirmed) throw new AppError(409, 'This email is already verified. Just sign in.', 'ALREADY_VERIFIED');
     const { error } = await supabasePublic().auth.resend({
       type: 'signup',
       email: req.valid.body.email,
@@ -159,25 +184,28 @@ router.post(
     });
     if (error) {
       req.log.warn({ code: error.code, status: error.status }, 'resend confirmation failed');
-      if (error.code === 'over_email_send_rate_limit' || error.status === 429) {
-        throw new AppError(429, 'Too many emails were sent in a short time. Please wait a few minutes and try again.', 'TOO_MANY_EMAILS');
-      }
+      if (error.code === 'over_email_send_rate_limit' || error.status === 429) throw tooManyEmails();
+      throw new AppError(502, 'The verification email could not be sent right now. Please try again in a few minutes.', 'EMAIL_NOT_SENT');
     }
-    // Same answer otherwise, so it never reveals whether an account exists.
-    res.json({ message: 'If this email has an account that is not verified yet, a new verification link has been sent.' });
+    res.json({ message: 'A new verification link has been sent. Open it from your inbox (check spam too), then sign in.' });
   },
 );
 
 router.post(
   '/password/forgot',
-  otpLimiter,
+  accountEmailLimiter,
   validate({ body: z.object({ email }).strict() }),
   async (req, res) => {
+    if (!(await accountByEmail(req.valid.body.email))) throw noAccount("The reset link can't be sent: ");
     const { error } = await supabasePublic().auth.resetPasswordForEmail(req.valid.body.email, {
       redirectTo: env.AUTH_REDIRECT_URL,
     });
-    if (error) req.log.warn({ code: error.code }, 'password reset email failed');
-    res.json({ message: 'If an account exists for this email, a reset link has been sent.' });
+    if (error) {
+      req.log.warn({ code: error.code, status: error.status }, 'password reset email failed');
+      if (error.code === 'over_email_send_rate_limit' || error.status === 429) throw tooManyEmails();
+      throw new AppError(502, 'The reset link could not be sent right now. Please try again in a few minutes.', 'EMAIL_NOT_SENT');
+    }
+    res.json({ message: 'A reset link has been sent to this email. Check your inbox and spam folder.' });
   },
 );
 
