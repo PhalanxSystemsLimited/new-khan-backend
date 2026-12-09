@@ -17,6 +17,7 @@ import { audit } from '../../utils/audit.js';
 import { assertUnused } from '../../utils/safeDelete.js';
 import { bigIdParam, busClass, intId, isoDate, isoDateTime, longText, personName } from '../../utils/schemas.js';
 import { seatOrder } from '../../utils/seats.js';
+import { missingCountSql, pairCountSql } from '../fares/fareGaps.js';
 
 const router = Router();
 const admin = [requireAuth, requireRole(...ADMIN_ROLES)];
@@ -144,7 +145,7 @@ router.get(
  */
 router.get('/:id/bus-options', ...staff, validate({ params: bigIdParam }), async (req, res) => {
   const t = await one(
-    `SELECT t.id, t.departure_at, t.arrival_at, b.layout_id FROM trips t JOIN buses b ON b.id = t.bus_id WHERE t.id = $1`,
+    `SELECT t.id, t.route_id, t.departure_at, t.arrival_at, b.layout_id FROM trips t JOIN buses b ON b.id = t.bus_id WHERE t.id = $1`,
     [req.valid.params.id],
   );
   if (!t) throw AppError.notFound('Trip not found');
@@ -154,10 +155,13 @@ router.get('/:id/bus-options', ...staff, validate({ params: bigIdParam }), async
             (SELECT o.id FROM trips o
              WHERE o.bus_id = b.id AND o.id <> $1 AND o.status NOT IN ('cancelled', 'arrived') AND ${confirmed}
                AND tstzrange(o.departure_at, o.arrival_at) && tstzrange($3::timestamptz, $4::timestamptz)
-             ORDER BY o.departure_at LIMIT 1) AS busy_trip_id
+             ORDER BY o.departure_at LIMIT 1) AS busy_trip_id,
+            -- Stop pairs of the trip's route with no fare of this bus's class on the trip's day (0 = all set).
+            ${missingCountSql('$5::int', 'b.bus_class', "($3::timestamptz AT TIME ZONE 'Asia/Karachi')::date")} AS fare_missing,
+            ${pairCountSql('$5::int')} AS fare_pairs
      FROM buses b WHERE b.is_active AND b.layout_id = $2
      ORDER BY b.fleet_no NULLS LAST, b.id`,
-    [t.id, t.layoutId, t.departureAt, t.arrivalAt],
+    [t.id, t.layoutId, t.departureAt, t.arrivalAt, t.routeId],
   );
   res.set('Cache-Control', 'no-store');
   res.json({ data: rows });
@@ -313,7 +317,10 @@ router.get(
               (SELECT count(*) FROM trip_vouchers tv WHERE tv.trip_id = t.id AND tv.status = 'generated')::int AS vouchers_generated,
               lv.terminal_name AS last_left, lv.generated_at AS last_left_at,
               r.destination_terminal_id, dt.is_origin AS ends_at_origin,
-              (SELECT l.round_trip_id FROM round_trip_legs l WHERE l.trip_id = t.id) AS round_trip_id
+              (SELECT l.round_trip_id FROM round_trip_legs l WHERE l.trip_id = t.id) AS round_trip_id,
+              -- Stop pairs that cannot be sold on this bus: no fare of its class on the trip's day (0 = all set).
+              ${missingCountSql('t.route_id', 'b.bus_class', "(t.departure_at AT TIME ZONE 'Asia/Karachi')::date")} AS fare_missing,
+              ${pairCountSql('t.route_id')} AS fare_pairs
        FROM trips t JOIN routes r ON r.id = t.route_id JOIN buses b ON b.id = t.bus_id
        LEFT JOIN drivers d ON d.id = t.driver_id
        JOIN terminals dt ON dt.id = r.destination_terminal_id
@@ -414,6 +421,21 @@ router.patch(
         await assertBusFree(client, b.busId, t.departureAt, t.arrivalAt, '', id);
         if (nb.busClass !== t.busClass) {
           warnings.push(`Bus ${nb.registrationNo} is ${nb.busClass}; the tickets on this trip were sold at ${t.busClass} fares.`);
+        }
+      }
+      // Every save with a bus: seats that cannot be sold on it (stop pairs with no fare of its class on the trip's day).
+      if (b.busId) {
+        const saved = await one(`SELECT bus_class, registration_no FROM buses WHERE id = $1`, [b.busId], client);
+        const gap = saved && await one(
+          `SELECT ${missingCountSql('$1::int', '$2::bus_class', "($3::timestamptz AT TIME ZONE 'Asia/Karachi')::date")} AS missing,
+                  ${pairCountSql('$1::int')} AS pairs`,
+          [t.routeId, saved.busClass, t.departureAt],
+          client,
+        );
+        if (gap?.missing > 0) {
+          warnings.push(gap.missing >= gap.pairs
+            ? `This route has no ${saved.busClass} fare, so no seat on bus ${saved.registrationNo} can be sold. Set the ${saved.busClass} fares on the Fares page.`
+            : `${gap.missing} of ${gap.pairs} stop pairs on this route have no ${saved.busClass} fare, so those seats on bus ${saved.registrationNo} cannot be sold. Set them on the Fares page.`);
         }
       }
       const driverId = b.driverId !== undefined ? b.driverId : t.driverId;

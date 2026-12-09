@@ -9,6 +9,7 @@ import { audit } from '../../utils/audit.js';
 import { busClass, idParam, intId, isoDate, time } from '../../utils/schemas.js';
 import { busConfirmReady } from '../trips/busConfirm.js';
 import { assertUnused } from '../../utils/safeDelete.js';
+import { missingCountSql, pairCountSql, TODAY_SQL } from '../fares/fareGaps.js';
 import { customRouteSchema, findOrCreateRoute } from '../routes/customRoute.js';
 
 const router = Router();
@@ -55,7 +56,12 @@ const COLS = {
 
 router.get('/', ...staff, validate({ query: z.object({ routeId: intId.optional() }).strict() }), async (req, res) => {
   const { rows } = await query(
-    `SELECT s.*, r.name AS route_name, b.registration_no AS default_bus
+    `SELECT s.*, r.name AS route_name, b.registration_no AS default_bus, b.bus_class::text AS default_bus_class,
+            -- Stop pairs with no fare of the schedule's class / its default bus's class, from today or its start date.
+            ${missingCountSql('s.route_id', 's.bus_class', `GREATEST(${TODAY_SQL}, s.effective_from)`)} AS fare_missing,
+            CASE WHEN b.bus_class IS NOT NULL AND b.bus_class <> s.bus_class
+                 THEN ${missingCountSql('s.route_id', 'b.bus_class', `GREATEST(${TODAY_SQL}, s.effective_from)`)} ELSE 0 END AS bus_fare_missing,
+            ${pairCountSql('s.route_id')} AS fare_pairs
      FROM schedules s JOIN routes r ON r.id = s.route_id LEFT JOIN buses b ON b.id = s.default_bus_id
      WHERE ($1::int IS NULL OR s.route_id = $1)
      ORDER BY r.name, s.departure_time`,

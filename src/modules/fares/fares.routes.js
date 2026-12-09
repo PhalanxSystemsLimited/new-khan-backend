@@ -2,14 +2,39 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { query, one } from '../../config/db.js';
 import { validate } from '../../middleware/validate.js';
-import { requireAuth, requireRole, ADMIN_ROLES } from '../../middleware/auth.js';
+import { requireAuth, requireRole, ADMIN_ROLES, STAFF_ROLES } from '../../middleware/auth.js';
 import { AppError } from '../../utils/AppError.js';
 import { buildUpdate } from '../../utils/sql.js';
 import { audit } from '../../utils/audit.js';
 import { busClass, idParam, intId, isoDate, money } from '../../utils/schemas.js';
+import { allCoverage, fareGaps, routeCoverage } from './fareGaps.js';
 
 const router = Router();
 const admin = [requireAuth, requireRole(...ADMIN_ROLES)];
+const staff = [requireAuth, requireRole(...STAFF_ROLES)];
+
+/** Routes and bus classes in use (schedules, upcoming trips) with stop pairs that have no fare (fareGaps.js). */
+router.get('/gaps', ...staff, async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ data: await fareGaps() });
+});
+
+/** Every active route today: stop pairs and missing fares per class, as counts. */
+router.get('/coverage-all', ...staff, async (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ data: await allCoverage() });
+});
+
+/** One route on a date (default today): its number of stop pairs and the missing pairs of each class. */
+router.get(
+  '/coverage',
+  ...staff,
+  validate({ query: z.object({ routeId: intId, date: isoDate.optional() }).strict() }),
+  async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json({ data: await routeCoverage(req.valid.query.routeId, req.valid.query.date) });
+  },
+);
 
 router.get(
   '/',

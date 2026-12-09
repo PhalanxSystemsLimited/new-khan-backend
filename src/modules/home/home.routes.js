@@ -119,6 +119,11 @@ homeRouter.get(
         }))
         .filter((x) => x.fare !== null);
       const boards = r.isBoardingPoint && destinations.length > 0;
+      // Later stops this bus cannot be sold to from here: no fare of its class (shown on the card, so a missing
+      // fare is not a silent missing Sell button). Only for buses that pick up passengers here.
+      const noFareTo = r.isBoardingPoint && !r.endsHere
+        ? later.filter((s) => !destinations.some((d) => d.stopId === s.id)).map((s) => s.city)
+        : [];
       return {
         tripId: r.tripId,
         status: r.status,
@@ -133,6 +138,8 @@ homeRouter.get(
         section,
         busConfirmed: r.busConfirmed,
         boardsHere: boards,
+        busClass: r.busClass,
+        noFareTo,
         seatsLeft: Math.max(0, r.seats - r.taken),
         seats: r.seats,
         voucher: r.voucherId ? { id: r.voucherId, voucherNo: r.voucherNo } : null,
