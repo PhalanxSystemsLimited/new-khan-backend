@@ -7,6 +7,7 @@ import { validate } from '../../middleware/validate.js';
 import { forgetUserTokens, requireAuth } from '../../middleware/auth.js';
 import { accountEmailLimiter, authLimiter, otpLimiter } from '../../middleware/rateLimit.js';
 import { AppError } from '../../utils/AppError.js';
+import { authBusy, authServiceBusy } from '../../utils/authService.js';
 import { cnic, email, password, personName, phone } from '../../utils/schemas.js';
 import { cnicDisplay } from '../../utils/cnic.js';
 
@@ -71,6 +72,7 @@ router.post('/signup', authLimiter, validate({ body: signupSchema }), async (req
   });
   if (error) {
     req.log.info({ code: error.code, status: error.status }, 'signup failed');
+    if (authServiceBusy(error)) throw authBusy();
     // Say why, where it is safe to: Supabase's email limit and weak passwords are not secrets.
     if (error.code === 'over_email_send_rate_limit' || error.status === 429) {
       throw new AppError(429, 'Too many accounts were created in the last hour. Please try again later, or sign in with a phone code.', 'TOO_MANY_SIGNUPS');
@@ -107,6 +109,11 @@ router.post(
   async (req, res) => {
     if (!(await accountByEmail(req.valid.body.email))) throw noAccount('Sign-in failed: ');
     const { data, error } = await supabasePublic().auth.signInWithPassword(req.valid.body);
+    // Supabase's own limit or an outage: never "wrong password" for a right one.
+    if (authServiceBusy(error)) {
+      req.log.warn({ code: error.code, status: error.status }, 'sign-in service busy');
+      throw authBusy();
+    }
     // Supabase only says "not confirmed" once the password is right.
     if (error?.code === 'email_not_confirmed') {
       throw new AppError(403, 'Your email is not verified yet. Press "Verify now" to get a new verification link.', 'EMAIL_NOT_CONFIRMED');
@@ -142,6 +149,7 @@ router.post(
       token: req.valid.body.token,
       type: 'sms',
     });
+    if (authServiceBusy(error)) throw authBusy();
     if (error || !data.session) throw AppError.unauthorized('Invalid or expired code');
     res.json(sessionPayload(data.session, data.user));
   },
@@ -155,6 +163,11 @@ router.post(
     const { data, error } = await supabasePublic().auth.refreshSession({
       refresh_token: req.valid.body.refreshToken,
     });
+    // Busy is not "expired": a 401 here signs the person out, a 503 keeps them signed in to try again.
+    if (authServiceBusy(error)) {
+      req.log.warn({ code: error.code, status: error.status }, 'session refresh: sign-in service busy');
+      throw new AppError(503, 'The system is busy, please try again in a moment.', 'RETRY');
+    }
     if (error || !data.session) throw AppError.unauthorized('Session expired, please log in again');
     res.json(sessionPayload(data.session, data.user));
   },
@@ -184,6 +197,7 @@ router.post(
     });
     if (error) {
       req.log.warn({ code: error.code, status: error.status }, 'resend confirmation failed');
+      if (authServiceBusy(error)) throw authBusy();
       if (error.code === 'over_email_send_rate_limit' || error.status === 429) throw tooManyEmails();
       throw new AppError(502, 'The verification email could not be sent right now. Please try again in a few minutes.', 'EMAIL_NOT_SENT');
     }
@@ -202,6 +216,7 @@ router.post(
     });
     if (error) {
       req.log.warn({ code: error.code, status: error.status }, 'password reset email failed');
+      if (authServiceBusy(error)) throw authBusy();
       if (error.code === 'over_email_send_rate_limit' || error.status === 429) throw tooManyEmails();
       throw new AppError(502, 'The reset link could not be sent right now. Please try again in a few minutes.', 'EMAIL_NOT_SENT');
     }

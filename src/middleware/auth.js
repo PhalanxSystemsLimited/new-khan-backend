@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { supabaseAdmin } from '../config/supabase.js';
 import { one } from '../config/db.js';
 import { AppError } from '../utils/AppError.js';
+import { authCheckBusy, authServiceBusy } from '../utils/authService.js';
 import { countAccount } from './rateLimit.js';
 
 /*
@@ -87,6 +88,9 @@ async function authUser(token) {
   if (hit) authCache.delete(key);
 
   const { data, error } = await supabaseAdmin.auth.getUser(token);
+  // Supabase busy or unreachable: the token may be perfectly good. A 401 here made the website sign the person
+  // out in the middle of a booking, so they are told to try again instead.
+  if (authServiceBusy(error)) throw authCheckBusy();
   if (error || !data?.user) throw AppError.unauthorized('Invalid or expired session');
 
   const until = Math.min(now + AUTH_CACHE_MS, tokenExpiry(token));

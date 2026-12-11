@@ -96,11 +96,17 @@ function authTarget(req) {
  * across all accounts (one address cannot try a few guesses on thousands of accounts). Supabase's own sign-in
  * service keeps limits of its own as well.
  */
+/**
+ * Only refusals count as failed attempts (wrong password, no account, bad code). Not a "busy, try again" (5xx):
+ * when Supabase's sign-in service was busy, real customers pressing Sign in again must not lock themselves out.
+ */
+const notAFailedAttempt = (_req, res) => res.statusCode < 400 || res.statusCode >= 500;
 const authAccountLimiter = rateLimit({
   ...base,
   windowMs: 15 * 60 * 1000,
   limit: 10,
   skipSuccessfulRequests: true,
+  requestWasSuccessful: notAFailedAttempt,
   keyGenerator: (req) => `${req.ip}|${authTarget(req)}`,
   message: message('Too many sign-in attempts for this account, please try again in 15 minutes.'),
 });
@@ -109,6 +115,7 @@ const authAddressLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 100,
   skipSuccessfulRequests: true,
+  requestWasSuccessful: notAFailedAttempt,
   message: message('Too many authentication attempts, please try again in 15 minutes.'),
 });
 export const authLimiter = [authAddressLimiter, authAccountLimiter];

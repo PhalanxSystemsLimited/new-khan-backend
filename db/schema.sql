@@ -792,12 +792,19 @@ CREATE OR REPLACE FUNCTION expire_stale_bookings()
 RETURNS INT LANGUAGE plpgsql SET search_path = public AS $$
 DECLARE n INT;
 BEGIN
+    -- A hold another transaction is already expiring (or paying) is skipped, so reservations never wait for each
+    -- other here (migration 2026-12-11-expiry-skip-locked.sql).
     UPDATE bookings b SET status = 'expired'
-    WHERE b.status = 'pending' AND b.hold_expires_at IS NOT NULL AND b.hold_expires_at < now()
-      AND (b.hold_expires_at < now() - interval '20 minutes'
-           OR NOT EXISTS (SELECT 1 FROM payments p
-                          WHERE p.booking_id = b.id AND p.gateway = 'safepay'
-                            AND p.status IN ('initiated', 'pending') AND p.gateway_txn_id IS NOT NULL));
+    WHERE b.id IN (
+        SELECT s.id FROM bookings s
+        WHERE s.status = 'pending' AND s.hold_expires_at IS NOT NULL AND s.hold_expires_at < now()
+          AND (s.hold_expires_at < now() - interval '20 minutes'
+               OR NOT EXISTS (SELECT 1 FROM payments p
+                              WHERE p.booking_id = s.id AND p.gateway = 'safepay'
+                                AND p.status IN ('initiated', 'pending') AND p.gateway_txn_id IS NOT NULL))
+        FOR UPDATE SKIP LOCKED
+    )
+    AND b.status = 'pending';
     GET DIAGNOSTICS n = ROW_COUNT;
     RETURN n;
 END;

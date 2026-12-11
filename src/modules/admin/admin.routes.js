@@ -14,8 +14,11 @@ import { markPaymentRefunded } from '../bookings/bookings.service.js';
 import { assertUnused } from '../../utils/safeDelete.js';
 
 const router = Router();
-/** Admins: everything here. Managers: only reading refunds and reports. */
-const MANAGER_READABLE = [/^\/refunds\/?$/, /^\/reports\//];
+/**
+ * Admins: everything here. Managers: only reading refunds, reports, and the cities and terminals list (the
+ * terminal picker on Counter and Cargo desk: a manager without a terminal of their own could not choose one).
+ */
+const MANAGER_READABLE = [/^\/refunds\/?$/, /^\/reports\//, /^\/locations\/?$/];
 router.use(requireAuth, (req, _res, next) => {
   if (ADMIN_ROLES.includes(req.user.role)) return next();
   if (req.user.role === 'manager' && req.method === 'GET' && MANAGER_READABLE.some((r) => r.test(req.path))) return next();
